@@ -1,5 +1,5 @@
 ﻿# Activators
-# 2026.11.24 A.Inoue
+# 2026.11.29 A.Inoue
 
 from pyaino.Config import *
 from pyaino.nucleus import Function
@@ -46,7 +46,7 @@ def step(x):
 
 class Sigmoid(ActivatorBase):
     def __forward__(self, x):
-        y = 1 / (1 + np.exp(-x))
+        y = snp.sigmoid(x)
         self.y = y
         return y
 
@@ -64,7 +64,7 @@ class SigmoidWithLoss(ActivatorBase):
         self.sumup = kwargs.pop('sumup', False)
         
     def __forward__(self, x):
-        y = 1 / (1 + np.exp(-x))
+        y = snp.sigmoid(x)
         self.y = y
         return y
 
@@ -79,7 +79,7 @@ class SigmoidOut(ActivatorBase):
         super().__init__()
         
     def __forward__(self, x):
-        y = 1 / (1 + np.exp(-x))
+        y = snp.sigmoid(x)
         self.y = y
         return y
 
@@ -168,7 +168,7 @@ class ELU(ActivatorBase):
         
     def __forward__(self, x):
         self.x = x
-        y = np.where(x<=0, self.c * (np.exp(x) - 1), x)
+        y = np.where(x<=0, self.c * np.expm1(np.minimum(x, 0)), x)
         self.y = y
         return y #.astype(Config.dtype)
 
@@ -189,13 +189,13 @@ class Swish(ActivatorBase):
     def __forward__(self, x):
         self.x = x
         beta_x = self.beta * x
-        s = 1 / (1 + np.exp(-beta_x)) # sigmoid
+        s = snp.sigmoid(beta_x)
         y = x * s
         return y
 
     def __backward__(self, gy):
         x = self.x
-        s = 1 / (1 + np.exp(-self.beta * x))
+        s = snp.sigmoid(self.beta * x)
         gx = gy * (s + self.beta * x * s * (1 - s))
         return gx
 
@@ -205,12 +205,12 @@ def swish(x, beta=1.0):
 class Softplus(ActivatorBase):
     def __forward__(self, x):
         self.x = x
-        y = np.log(1 + np.exp(x))
+        y = snp.softplus(x)
         return y
 
     def __backward__(self, gy):
         x = self.x              
-        gx = gy / (1 + np.exp(-x))
+        gx = gy * snp.sigmoid(x)
         return gx
 
 def softplus(x):
@@ -219,14 +219,14 @@ def softplus(x):
 class Mish(ActivatorBase):
     def __forward__(self, x):
         self.x = x
-        ts = np.tanh(np.log(1 + np.exp(x)))
+        ts = np.tanh(snp.softplus(x))
         y = x * ts
         return y
 
     def __backward__(self, gy):
         x = self.x
-        s = 1 / (1 + np.exp(-x))
-        ts = np.tanh(np.log(1 + np.exp(x)))
+        s = snp.sigmoid(x)
+        ts = np.tanh(snp.softplus(x))
         gx = gy * (ts + (1 - ts**2) * x * s)
         return gx
 

@@ -12,7 +12,8 @@
 #   Config / Functions / Activators / Optimizers / Initializer
 #   LossFunctions / Regularizers / Neuron / common_function
 #
-# nucleus / HDFunctions / safe_np は ufiesia には持ち込まない。
+# nucleus / HDFunctions は ufiesia には持ち込まない。
+# safe_np は数値安定化のための演算だけを引き継ぐ。
 # Config は ufiesia0 相当の最小構成を生成する。
 # `from ufiesia.Config import *` 後の `np = Config.np` は自動挿入しない。
 
@@ -32,7 +33,6 @@ from pathlib import Path
 UFIESIA_EXCLUDE = {
     "nucleus",
     "HDFunctions",
-    "safe_np",
     "pyaino_to_ufiesia",
 }
 
@@ -362,9 +362,33 @@ def special_ranges(original: str, module_name: str, tree: ast.AST):
     return ranges, notes
 
 
-def structural_transform(source: str, module_name: str) -> tuple[str, list[str]]:
+SAFE_NP_SECTION = "#### 数値的に安定な演算"
+
+
+def safe_np_section(source: str) -> tuple[str, set[str]]:
+    """数値安定化の節を抽出し、公開関数名を取得する。"""
+    lines = source.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.startswith(SAFE_NP_SECTION)]
+    if len(starts) != 1:
+        raise RuntimeError("safe_np: numerical stability section must occur exactly once")
+    start = starts[0]
+    end = next((i for i in range(start + 1, len(lines))
+                if lines[i].startswith("#### ")), len(lines))
+    section = "".join(lines[start:end])
+    names = {node.name for node in ast.parse(section).body
+             if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")}
+    if not {"sigmoid", "softplus"} <= names:
+        raise RuntimeError("safe_np: sigmoid / softplus definitions are missing")
+    return section, names
+
+
+def structural_transform(source: str, module_name: str, stable_names: set[str] | None = None) -> tuple[str, list[str]]:
+    stable_names = {"sigmoid", "softplus"} if stable_names is None else stable_names
     original = source
     tree = ast.parse(original)
+    uses_stable = any(isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+                      and n.value.id == "snp" and n.attr in stable_names
+                      for n in ast.walk(tree))
     info = class_index(tree)
 
     # 改行数を変える前に、ASTの位置情報で .forward を挿入する。
@@ -452,7 +476,7 @@ def structural_transform(source: str, module_name: str) -> tuple[str, list[str]]
         if re.match(r"^\s*from\s+pyaino\s+import\s+nucleus\b", line):
             i += 1
             continue
-        if re.match(r"^\s*from\s+pyaino\s+import\s+safe_np\s+as\s+snp\b", line):
+        if not uses_stable and re.match(r"^\s*from\s+pyaino\s+import\s+safe_np\s+as\s+snp\b", line):
             i += 1
             continue
 
@@ -493,7 +517,9 @@ def structural_transform(source: str, module_name: str) -> tuple[str, list[str]]
 
         line = line.replace("super().__forward__(", "super().forward(")
         line = line.replace("super().__backward__(", "super().backward(")
-        line = line.replace("snp.", "np.")
+        line = re.sub(r"\bsnp\.([A-Za-z_]\w*)",
+                      lambda m: m.group(0) if m.group(1) in stable_names
+                      else "np." + m.group(1), line)
         # safe_np.add_at は NumPy/CuPy の ufunc.at に対応する。
         line = line.replace("np.add_at(", "np.add.at(")
 
@@ -817,9 +843,13 @@ MODULE_HOOKS = {
 }
 
 
-def convert_text(source: str, module_name: str) -> tuple[str, list[str]]:
+def convert_text(source: str, module_name: str, stable_names: set[str] | None = None) -> tuple[str, list[str]]:
+    if module_name == "safe_np":
+        section, _ = safe_np_section(source)
+        text = "# safe_np.py (generated from pyaino)\nfrom ufiesia.Config import *\n\n" + section
+        return text, ["numerical stability section retained"]
     notes = []
-    text, more = structural_transform(source, module_name)
+    text, more = structural_transform(source, module_name, stable_names)
     notes.extend(more)
 
     hook = MODULE_HOOKS.get(module_name)
@@ -829,7 +859,8 @@ def convert_text(source: str, module_name: str) -> tuple[str, list[str]]:
     return text, notes
 
 
-def audit_source(text: str, file_name: str) -> AuditResult:
+def audit_source(text: str, file_name: str, stable_names: set[str] | None = None) -> AuditResult:
+    stable_names = {"sigmoid", "softplus"} if stable_names is None else stable_names
     result = AuditResult(file=file_name)
     try:
         tree = ast.parse(text)
@@ -839,7 +870,18 @@ def audit_source(text: str, file_name: str) -> AuditResult:
         result.issues.append(f"SyntaxError: {e}")
         return result
 
+    parents = parent_map(tree)
+    has_snp = any(isinstance(n, ast.ImportFrom) and n.module == "ufiesia"
+                  and any(a.name == "safe_np" and a.asname == "snp" for a in n.names)
+                  for n in ast.walk(tree))
     for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "snp":
+            parent = parents.get(node)
+            if not (has_snp and isinstance(parent, ast.Attribute)
+                    and parent.value is node and parent.attr in stable_names):
+                result.issues.append(f"unresolved safe_np reference at line {node.lineno}")
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "np" and node.attr in stable_names:
+            result.issues.append(f"numerical stability function incorrectly mapped to np at line {node.lineno}: {node.attr}")
         if isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             if mod == "pyaino" or mod.startswith("pyaino."):
@@ -865,7 +907,7 @@ def audit_source(text: str, file_name: str) -> AuditResult:
                 result.issues.append(f"{node.name} remains at line {node.lineno}")
 
         if isinstance(node, ast.Name) and node.id in {
-            "nucleus", "HDArray", "XArray", "CompositFunction", "Function", "snp",
+            "nucleus", "HDArray", "XArray", "CompositFunction", "Function",
         }:
             result.issues.append(f"pyaino-specific name '{node.id}' remains at line {node.lineno}")
 
@@ -999,15 +1041,16 @@ def discover_pyaino() -> Path:
     return Path(next(iter(spec.submodule_search_locations)))
 
 
-def convert_file(src: Path, dst: Path, module_name: str | None = None) -> ConvertResult:
+def convert_file(src: Path, dst: Path, module_name: str | None = None,
+                 stable_names: set[str] | None = None) -> ConvertResult:
     stem = (module_name or src.stem).split(".")[-1]
     if stem in UFIESIA_EXCLUDE:
         return ConvertResult(str(src), str(dst), "skip")
 
     source = read_source(src)
-    text, notes = convert_text(source, stem)
+    text, notes = convert_text(source, stem, stable_names)
     write_state = write_source(dst, text)
-    audit = audit_source(text, str(dst))
+    audit = audit_source(text, str(dst), stable_names)
     return ConvertResult(
         str(src), str(dst), "convert", audit, notes, write_state=write_state
     )
@@ -1016,6 +1059,11 @@ def convert_file(src: Path, dst: Path, module_name: str | None = None) -> Conver
 def convert_package(src_dir: Path, dst_dir: Path, clean=False) -> list[ConvertResult]:
     """CURRENT_MODULES に列挙された正式モジュールだけを変換する。"""
     modules = read_current_modules(src_dir)
+    stable_names = None
+    if "safe_np" in modules:
+        safe_source = module_source(src_dir, "safe_np")
+        if safe_source is not None:
+            _, stable_names = safe_np_section(read_source(safe_source))
 
     if clean and dst_dir.exists():
         shutil.rmtree(dst_dir)
@@ -1046,7 +1094,9 @@ def convert_package(src_dir: Path, dst_dir: Path, clean=False) -> list[ConvertRe
             continue
 
         destination = module_destination(dst_dir, module, source)
-        result = convert_file(source, destination, module_name=stem)
+        result = convert_file(source, destination, module_name=stem, stable_names=stable_names)
+        if stable_names is None and result.audit and "from ufiesia import safe_np as snp" in read_source(destination):
+            result.audit.issues.append("safe_np must exist and be registered in CURRENT_MODULES")
         results.append(result)
         if result.action == "convert":
             converted_modules.append(module)
