@@ -1,5 +1,5 @@
 # HDFunctions 
-# 20260923 A.Inoue
+# 20261201 A.Inoue
 
 from pyaino.Config import *
 from pyaino.nucleus import HDArray, HDFunction
@@ -834,7 +834,7 @@ def dot(x, w):
 class MatMul(HDFunction):
     def __forward__(self, x0, x1):
         self.x0, self.x1 = x0, x1
-        y = np.matmul(x0, x1)
+        y = snp.matmul(x0, x1)
         return y
 
     def __backward__(self, gy):

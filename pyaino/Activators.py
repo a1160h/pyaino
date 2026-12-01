@@ -1,5 +1,5 @@
 ﻿# Activators
-# 2026.11.30 A.Inoue
+# 20261201 A.Inoue
 
 from pyaino.Config import *
 from pyaino.nucleus import Function
@@ -187,7 +187,7 @@ def elu(x, c=1.0):
 class Swish(ActivatorBase):
     def __init__(self, **kwargs):
         super().__init__()
-        self.beta = kwargs.pop('beta', 1.0)
+        self.beta = np.array(kwargs.pop('beta', 1.0), dtype=Config.dtype) # 型昇格防止
         
     def __forward__(self, x):
         self.x = x
@@ -297,24 +297,34 @@ def geluap(x):
 class Softmax(ActivatorBase):
     def __init__(self, temperature=1.0, **kwargs):
         super().__init__()
-        self.temperature = temperature
-
+        self.temperature = np.array(temperature, dtype=Config.dtype)
+        self.lowp = np.dtype(Config.dtype).name in ('float16', 'bfloat16')
+       
     def __forward__(self, x):
-        x = x / self.temperature   # 温度スケーリング
-        max_x = np.max(x, axis=-1, keepdims=True) #if dimx>1 else np.max(x)
-        exp_a = np.exp(x - max_x)  # オーバーフロー対策
-        sum_exp_a = snp.sum(exp_a, axis=-1, keepdims=True) #if dimx>1 else snp.sum(exp_a) 
+        v = x.astype('float32') if self.lowp else x
+        v = v / self.temperature   # 温度スケーリング
+        max_v = np.max(v, axis=-1, keepdims=True)
+        exp_a = np.exp(v - max_v)  # オーバーフロー対策
+        del v
+        sum_exp_a = snp.sum(exp_a, axis=-1, keepdims=True)
         y = exp_a / sum_exp_a      # 0除算はオーバーフロー対策により不要
-        self.y = y
-        return y
+        self.y = y.astype(Config.dtype, copy=False)
+        return self.y
 
-    def __backward__(self, gy): # ソフトマックス本来の逆伝播
+    def __backward__(self, gy):    # ソフトマックス本来の逆伝播
         y = self.y
-        gx = y * gy
+        if self.lowp:
+            y = y.astype('float32')
+            y /= snp.sum(y, axis=-1, keepdims=True)
+            g = gy.astype('float32')
+        else:
+            g = gy
+        gx = y * g
         sumdx = snp.sum(gx, axis=-1, keepdims=True)
         gx -= y * sumdx
-        gx = gx / self.temperature # 温度スケーリング
-        return gx
+        gx /= self.temperature     # 温度スケーリング
+        return gx.astype(Config.dtype, copy=False)
+  
 
 def softmax(x, temperature=1.0):
     return Softmax(temperature=temperature)(x)
@@ -322,7 +332,7 @@ def softmax(x, temperature=1.0):
 class Softmax2(ActivatorBase):
     def __init__(self, temperature=1.0):
         super().__init__()
-        self.temperature = temperature
+        self.temperature = np.array(temperature, dtype=Config.dtype) # 型昇格防止
     
     def __forward__(self, x):
         """Softmaxの順伝播"""
@@ -336,7 +346,7 @@ class Softmax2(ActivatorBase):
         """Softmaxの逆伝播"""
         y = self.y
         batch_size, num_classes = y.shape
-        dx = np.empty_like(gy)
+        gx = np.empty_like(gy)
         
         for i in range(batch_size):
             # Softmax のヤコビアン行列
@@ -344,8 +354,9 @@ class Softmax2(ActivatorBase):
             jacobian = np.diagflat(z) - np.dot(z, z.T)
             
             # 逆伝播の計算
-            dx[i] = np.dot(jacobian, gy[i])
-        return dx / self.temperature  # 温度の影響を考慮
+            gx[i] = np.dot(jacobian, gy[i])
+        gx /= self.temperature  # 温度の影響を考慮
+        return gx
 
 def softmax2(x, temperature=1.0):
     return Softmax2(temperature=temperature)(x)

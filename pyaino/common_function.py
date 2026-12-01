@@ -787,7 +787,8 @@ def astype_dictionary(parameters, dtype=None):
 
     dtype = Config.dtype if dtype is None else dtype
 
-    if np.dtype(dtype).kind != 'f': # 浮動小数点型以外が指定された
+    if not (np.dtype(dtype).kind == 'f' or np.dtype(dtype).name == 'bfloat16'):
+        # 浮動小数点型以外が指定された
         raise TypeError(f'must be floating point, but {dtype} was given.')
 
     for k, p in parameters.items():
@@ -795,7 +796,7 @@ def astype_dictionary(parameters, dtype=None):
             continue
         if not hasattr(p, 'dtype'):
             raise TypeError(f'{k} has no dtype: {type(p)}')
-        if p.dtype.kind != 'f':
+        if not (p.dtype.kind == 'f' or p.dtype.name == 'bfloat16'):
             raise TypeError(f'{k} must be floating point, but dtype={p.dtype}')
 
         parameters[k] = p.astype(dtype)
