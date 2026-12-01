@@ -10,7 +10,6 @@ class Config:
     np    = None
     #dtype = 'f4'     # getattr(np, 'dtype') -> NG
     dtype = 'float32' # getattr(np, 'dtype') -> OK
-    inf = 1e30   # 初めはスカラ、後でset_np()の際に np.array(inf, dtype=Config.dtype)
     seed  = None
     derivative = False
     higher_derivative = False
@@ -24,10 +23,6 @@ class Config:
     backtrace_duration = False # バックトレース中かどうかを明示 20250506AI
     in_forward  = False # Function.__forward__  の実行中のみ True
     in_backward = False # Function.__backward__ の実行中のみ True
-
-def set_inf(value):
-    setattr(Config, 'inf', value)
-    print('Config.inf is set to', Config.inf)
 
 def set_dtype(value):
     #print('old_value =', getattr(Config, 'dtype'))
@@ -65,9 +60,6 @@ def set_np(value=None):
         print('Config.np is replaced!', end =' ')
         print(np.__name__, np.__version__, 'is running', np.random.rand(1))
         print("command 'np=Config.np' will set __main__ to use", Config.np.__name__, "as np.")
-
-    inf = np.array(float(Config.inf), dtype=Config.dtype)
-    setattr(Config, 'inf', inf)
 
 set_np()
 

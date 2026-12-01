@@ -366,7 +366,7 @@ SAFE_NP_SECTION = "#### 数値的に安定な演算"
 
 
 def safe_np_section(source: str) -> tuple[str, set[str]]:
-    """数値安定化の節を抽出し、公開関数名を取得する。"""
+    """数値安定化の節を抽出し、公開関数名と動的属性名を取得する。"""
     lines = source.splitlines(keepends=True)
     starts = [i for i, line in enumerate(lines) if line.startswith(SAFE_NP_SECTION)]
     if len(starts) != 1:
@@ -375,15 +375,31 @@ def safe_np_section(source: str) -> tuple[str, set[str]]:
     end = next((i for i in range(start + 1, len(lines))
                 if lines[i].startswith("#### ")), len(lines))
     section = "".join(lines[start:end])
-    names = {node.name for node in ast.parse(section).body
+    tree = ast.parse(section)
+    names = {node.name for node in tree.body
              if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")}
-    if not {"sigmoid", "softplus"} <= names:
-        raise RuntimeError("safe_np: sigmoid / softplus definitions are missing")
+    # モジュールの __getattr__ で提供する動的属性も引き継ぐ。
+    # if name == 'inf': などの形式から属性名を取得する。
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "__getattr__":
+            arg = node.args.args[0].arg
+            for branch in ast.walk(node):
+                if not isinstance(branch, ast.If):
+                    continue
+                test = branch.test
+                if (isinstance(test, ast.Compare)
+                        and isinstance(test.left, ast.Name) and test.left.id == arg
+                        and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
+                        and isinstance(test.comparators[0], ast.Constant)
+                        and isinstance(test.comparators[0].value, str)):
+                    names.add(test.comparators[0].value)
+    if not {"sigmoid", "softplus", "inf"} <= names:
+        raise RuntimeError("safe_np: sigmoid / softplus / inf definitions are missing")
     return section, names
 
 
 def structural_transform(source: str, module_name: str, stable_names: set[str] | None = None) -> tuple[str, list[str]]:
-    stable_names = {"sigmoid", "softplus"} if stable_names is None else stable_names
+    stable_names = {"sigmoid", "softplus", "inf"} if stable_names is None else stable_names
     original = source
     tree = ast.parse(original)
     uses_stable = any(isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
@@ -860,7 +876,7 @@ def convert_text(source: str, module_name: str, stable_names: set[str] | None = 
 
 
 def audit_source(text: str, file_name: str, stable_names: set[str] | None = None) -> AuditResult:
-    stable_names = {"sigmoid", "softplus"} if stable_names is None else stable_names
+    stable_names = {"sigmoid", "softplus", "inf"} if stable_names is None else stable_names
     result = AuditResult(file=file_name)
     try:
         tree = ast.parse(text)
@@ -880,8 +896,12 @@ def audit_source(text: str, file_name: str, stable_names: set[str] | None = None
             if not (has_snp and isinstance(parent, ast.Attribute)
                     and parent.value is node and parent.attr in stable_names):
                 result.issues.append(f"unresolved safe_np reference at line {node.lineno}")
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "np" and node.attr in stable_names:
+        # np.inf は NumPy/CuPy 本来の無限大としても正当に使用される。
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "np" and node.attr in stable_names and node.attr != "inf":
             result.issues.append(f"numerical stability function incorrectly mapped to np at line {node.lineno}: {node.attr}")
+        if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and node.value.id == "Config" and node.attr == "inf"):
+            result.issues.append(f"obsolete Config.inf remains at line {node.lineno}")
         if isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             if mod == "pyaino" or mod.startswith("pyaino."):

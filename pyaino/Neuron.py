@@ -1,5 +1,5 @@
 ﻿# Neuron
-# 20261127 A.Inoue
+# 20261130 A.Inoue
 
 import copy
 import warnings
@@ -4243,18 +4243,22 @@ class RoPE(Function):
         if offset < 0:
             raise ValueError("offset must be non-negative")
 
+        # float16の場合は回転係数の生成をfloat32で行う。
+        # baseのオーバーフローと回転角の精度低下を防止する。
+        dtype = 'float32' if x.dtype == np.dtype('float16') else x.dtype
+
         if self.inv_freq is None:
             if H % 2 != 0:
                 raise ValueError(f"RoPE requires even head_dim, but got {H}")
 
-            i = np.arange(H // 2, dtype=x.dtype)
+            i = np.arange(H // 2, dtype=dtype)
             self.inv_freq = self.base ** (-2.0 * i / H)
 
         N = offset + T
         if self.cos_sin is None or len(self.cos_sin) < N:
-            position = np.arange(N, dtype=x.dtype)
+            position = np.arange(N, dtype=dtype)
             theta = position[:, None] * self.inv_freq[None, :]
-            self.cos_sin = np.stack((np.cos(theta), np.sin(theta)), axis=-1)
+            self.cos_sin = np.stack((np.cos(theta), np.sin(theta)), axis=-1).astype(x.dtype, copy=False)
 
         cos = self.cos_sin[offset:N, :, 0]
         sin = self.cos_sin[offset:N, :, 1]
@@ -4439,13 +4443,13 @@ class AttentionUnit_bkup(Function):
                 self.tril = np.tril(np.ones((Tq,Tk), dtype=bool))
             else:
                 raise Exception(f"causality cannot be applied" + self.__class__.__name__)
-            a[:,:,self.tril==False] = - Config.inf
+            a[:,:,self.tril==False] = - snp.inf
 
         if mask is None:   # 無効トークンの処理
             self.mask = None
         elif mask.shape == (B, Tk):
             self.mask = mask.astype(bool)
-            a.transpose(0,3,1,2)[self.mask==False,:,:] = - Config.inf # (B,Tk,h,Tq)
+            a.transpose(0,3,1,2)[self.mask==False,:,:] = - snp.inf # (B,Tk,h,Tq)
         else:
             raise ValueError(f"Mask shape {mask.shape} must be ({B}, {Tk})" \
                            + self.__class__.__name__)
@@ -4586,13 +4590,13 @@ class AttentionUnit(Function):
                                                    #[None, None, :, :]
             else:
                 raise Exception(f"causality cannot be applied" + self.__class__.__name__)
-            a += (self.tril - 1.0) * Config.inf
+            a += (self.tril - 1.0) * snp.inf
        
         if mask is None:   # 無効トークンの処理 
             self.mask = None
         elif mask.shape==(B, Tk):
             self.mask = mask.astype(a.dtype)[:, None, None, :]       # (B,1,1,Tk)
-            a += (self.mask - 1.0) * Config.inf  # 無効個所は-inf
+            a += (self.mask - 1.0) * snp.inf  # 無効個所は-inf
         else:
             raise ValueError(f"Mask shape {mask.shape} must be ({B}, {Tk})" \
                            + self.__class__.__name__)
@@ -4777,10 +4781,10 @@ class QueryChunkAttentionUnit(AttentionUnit):
             if self.causality:
                 tril_chunk = np.tri(j-i, Tk, k=i, dtype=Config.dtype)[None, None, :, :]
                 self.tril[:,:,i:j,:] = tril_chunk
-                a_chunk += (tril_chunk - 1.0) * Config.inf
+                a_chunk += (tril_chunk - 1.0) * snp.inf
                 
             if self.mask is not None:
-                a_chunk += (self.mask - 1.0) * Config.inf # 無効個所は-inf
+                a_chunk += (self.mask - 1.0) * snp.inf # 無効個所は-inf
 
             a_soft_chunk = self.softmax(a_chunk)
 
@@ -4859,10 +4863,10 @@ class QueryChunkAttentionUnit(AttentionUnit):
             if self.causality:
                 tril_chunk = np.tri(j-i, Tk, k=i, dtype=Config.dtype)[None,None,:,:]
                 self.tril[:,:,i:j,:] = tril_chunk
-                a_chunk += (tril_chunk - 1.0) * Config.inf
+                a_chunk += (tril_chunk - 1.0) * snp.inf
                 
             if self.mask is not None:
-                a_chunk += (self.mask - 1.0) * Config.inf # 無効個所は-inf
+                a_chunk += (self.mask - 1.0) * snp.inf # 無効個所は-inf
 
             a_soft_chunk = self.softmax(a_chunk)
 
@@ -6380,7 +6384,7 @@ class RootMeanSquareNormalization(Function):
                 self.gbeta = np.zeros_like(self.beta)
         self.n_accum = 0
 
-    def __forward__(self, x, *, train=False):
+    def __forward__bkup(self, x, *, train=False):
         self.x = x
         if (self.ppl and self.sigma_ppl is None) or (self.sb and self.gamma is None):
             self.init_parameters(x.shape)
@@ -6398,7 +6402,29 @@ class RootMeanSquareNormalization(Function):
            
         return y        
 
-    def __backward__(self, gy, flush=True):
+
+    def __forward__(self, x, *, train=False):
+        self.x = x
+        if (self.ppl and self.sigma_ppl is None) or (self.sb and self.gamma is None):
+            self.init_parameters(x.shape)
+
+        # float16の場合は二乗平均平方根の算出をfloat32で行う。
+        v = x.astype('float32') if x.dtype == np.dtype('float16') else x
+        meansquare = np.mean(v*v, axis=self.axis, keepdims=True)
+        del v
+        self.sigma = np.sqrt(meansquare + self.eps).astype(x.dtype, copy=False) # 元のdtype
+        sigma = self.sigma_ppl if self.ppl and not train else self.sigma
+
+        y = x / sigma
+        if self.sb:
+            y *= self.gamma
+            if self.use_beta:
+                y += self.beta
+
+        return y
+
+
+    def __backward__bkup(self, gy, flush=True):
         x = self.x
         n = x.size // self.sigma.size        # 正規化対象の要素数
         z = x / self.sigma                   # 中間値：Norm出力=Scale&Bias入力
@@ -6428,7 +6454,58 @@ class RootMeanSquareNormalization(Function):
         gx += z * (gsigma / n)
         return gx
 
+    def __backward__(self, gy, flush=True):
+        x = self.x
+        fp16 = x.dtype == np.dtype('float16')
 
+        # float16の場合は内部演算をfloat32で行う。
+        v = x.astype('float32') if fp16 else x
+        n = x.size // self.sigma.size        # 正規化対象の要素数
+        z = v / self.sigma                   # 中間値：Norm出力=Scale&Bias入力
+        del v
+
+        g = gy.astype('float32') if fp16 else gy
+
+        if self.sb:
+            ggamma = np.sum(g * z, axis=self.remain_axis, keepdims=True)
+            if fp16:
+                ggamma = ggamma.astype(self.gamma.dtype, copy=False)
+
+            if self.use_beta:
+                gbeta = np.sum(g, axis=self.remain_axis, keepdims=True)
+                if fp16:
+                    gbeta = gbeta.astype(self.beta.dtype, copy=False)
+
+            if flush:
+                self.ggamma = ggamma
+                if self.use_beta:
+                    self.gbeta = gbeta
+                self.n_accum = 1
+            else:
+                self.ggamma += ggamma
+                if self.use_beta:
+                    self.gbeta += gbeta
+                self.n_accum += 1
+
+            gx = g * self.gamma
+        else:
+            gx = g if self.inplace or fp16 else g.copy()
+
+        del g
+
+        gsigma = np.sum(-gx * z, axis=self.axis, keepdims=True) / self.sigma
+        gx /= self.sigma
+        gx += z * (gsigma / n)
+
+        if fp16:
+            if not self.sb and self.inplace:
+                gy[...] = gx
+                return gy
+            gx = gx.astype(x.dtype, copy=False)
+
+        return gx
+
+    
 class RMSNormalization(RootMeanSquareNormalization):
     def __init__(self, axis=-1, scale_and_bias=False, inplace=False, **kwargs):
         # 正規化もscale_and_biasも同じく特長軸をaxisで指定
