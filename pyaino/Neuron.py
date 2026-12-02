@@ -1,5 +1,5 @@
 ﻿# Neuron
-# 20261201 A.Inoue
+# 20261202 A.Inoue
 
 import copy
 import warnings
@@ -4401,119 +4401,6 @@ class AttentionUnit_bkup(Function):
     def __init__(self, head=1, **kwargs): 
         super().__init__()
         print('Initialize', self.__class__.__name__, 'head =', head, kwargs)
-        self.head = head
-        causality   = kwargs.pop('causality',     False)     # 時系列の前後関係 
-        self.score_damp = kwargs.pop('score_damp', True)
-        temperature = kwargs.pop('temperature',     1.0)  
-        regularizer = kwargs.pop('regularizer',    None)
-       
-        if type(regularizer) == str:
-            self.regularizer = cf.eval_in_module(regularizer, Regularizers)
-        else:
-            self.regularizer = copy.deepcopy(regularizer) # インスタンス分離のために必須
-
-        self.causality = causality
-        self.softmax = Activators.Softmax(temperature=temperature)
-        self.DO = Dropout()
-        self.iter = 0
-        self.loss = 0
-        self.result1 = None
-        self.result2 = None
-        self.result3 = None
-        self.tril = None # causalityの制御のマスク
-        self.mask = None # 無効トークンのマスク
-       
-    def __forward__(self, v, k, q, *, mask=None, dropout=0.0):
-        B,Tv,C = v.shape
-        B,Tk,C = k.shape
-        B,Tq,C = q.shape
-        h = self.head
-        H = C // h
-        v = v.reshape(B,Tv,h,H).transpose(0,2,1,3) # (B,Tv,C)->(B,h,Tv,H)
-        k = k.reshape(B,Tk,h,H).transpose(0,2,1,3) # (B,Tk,C)->(B,h,Tk,H)
-        q = q.reshape(B,Tq,h,H).transpose(0,2,1,3) # (B,Tq,C)->(B,h,Tq,H)
-        a = snp.matmul(q, k.transpose(0,1,3,2))     # (B,h,Tq,H)@(B,h,H,Tk)->(B,h,Tq,Tk)
-        if self.score_damp:
-            a *= np.array(H ** -0.5, dtype=a.dtype)
-
-        if self.causality: # 時間の前後関係の保証
-            if self.tril is not None and self.tril.shape==(Tq,Tk):
-                pass
-            elif Tq==Tk:
-                self.tril = np.tril(np.ones((Tq,Tk), dtype=bool))
-            else:
-                raise Exception(f"causality cannot be applied" + self.__class__.__name__)
-            a[:,:,self.tril==False] = - snp.inf
-
-        if mask is None:   # 無効トークンの処理
-            self.mask = None
-        elif mask.shape == (B, Tk):
-            self.mask = mask.astype(bool)
-            a.transpose(0,3,1,2)[self.mask==False,:,:] = - snp.inf # (B,Tk,h,Tq)
-        else:
-            raise ValueError(f"Mask shape {mask.shape} must be ({B}, {Tk})" \
-                           + self.__class__.__name__)
-
-        a = self.softmax(a)
-        
-        if self.regularizer is not None: # aのエントロピーやKLDの算出
-            self.loss = self.regularizer.forward(a)
-            self.result1 = self.regularizer.result1
-            self.result2 = self.regularizer.result2
-            self.result3 = self.regularizer.result3
-        self.iter += 1 
-
-        a = self.DO.forward(a, dropout=dropout)
-        y = snp.matmul(a, v)            # (B,h,Tq,Tk)@(B,h,Tv,H)->(B,h,Tq,H), Tv=Tk
-        y = y.transpose(0,2,1,3).reshape(B,Tq,C)     # (B,h,Tq,H)->(B,Tq,C)
-        self.k = k                                   # key
-        self.q = q                                   # query
-        self.v = v                                   # value
-        self.a = a                                   # attention_weight
-        self.y = y
-        return y                                     # (B,Tq,C)
-
-    def __backward__(self, gy):
-        k = self.k
-        q = self.q
-        v = self.v
-        a = self.a
-        B, h, Tk, H = k.shape
-        B, h, Tq, H = q.shape
-        B, h, Tv, H = v.shape
-        C = h * H
-        gy = gy.reshape(B,Tq,h,H).transpose(0,2,1,3) # (B,Tq,C)->(B,h,Tq,H)
-        ga = snp.matmul(gy, v.transpose(0,1,3,2))     # (B,h,Tq,H)@(B,h,H,Tv)->(B,h,Tq,Tv) Tv=Tk
-        gv = snp.matmul(a.transpose(0,1,3,2), gy)     # (B,h,Tk,Tq)@(B,h,Tq,H)->(B,h,Tk,H) tk=Tv
-
-        ga = self.DO.backward(ga)
-
-        if self.regularizer is not None:          
-            ga2 = self.regularizer.backward()
-            ga += ga2                                # 勾配加算率はregularizer側に設定
-        
-        ga = self.softmax.backward(ga)
-        
-        if self.mask is not None:
-            ga.transpose(0,3,1,2)[self.mask==False,:,:] = 0
-        if self.causality:    
-            ga[:,:,self.tril==False] = 0
-        if self.score_damp:
-            ga *= np.array(H ** -0.5, dtype=ga.dtype)
-
-        gq = snp.matmul(ga, k)                      # (B,h,Tq,Tk)@(B,h,Tk,H)->(B,h,Tq,H)
-        #gk = snp.matmul(q.transpose(0,1,3,2), ga)  # <-これはNG 20250525AI
-        gk = snp.matmul(ga.transpose(0,1,3,2), q)   # (B,h,Tk,Tq)@(B,h,Tq,H)->(B,h,Tk,H)
-        gv = gv.transpose(0,2,1,3).reshape(B,Tv,C) # (B,h,Tv,H)->(B,Tv,C)
-        gk = gk.transpose(0,2,1,3).reshape(B,Tk,C) # (B,h,Tk,H)->(B,Tk,C)
-        gq = gq.transpose(0,2,1,3).reshape(B,Tq,C) # (B,h,Tq,H)->(B,Tq,C)
-        return gv, gk, gq
-
-class AttentionUnit(Function):
-    """ 汎用AttentionUnit(MultiHead対応) """
-    def __init__(self, head=1, **kwargs): 
-        super().__init__()
-        print('Initialize', self.__class__.__name__, 'head =', head, kwargs)
 
         if isinstance(head, int):
             self.head = head, head, head
@@ -4677,6 +4564,130 @@ class AttentionUnit(Function):
         return gq, gk, gv
 
 
+class AttentionCore(Function):
+    """ Attention演算とその微分（入出力は B,h,T,H） """
+    def __init__(self, **kwargs): 
+        super().__init__()
+        print('Initialize', self.__class__.__name__, kwargs)
+
+        causality   = kwargs.pop('causality',         False) # 時系列の前後関係 
+        self.score_damp = kwargs.pop('score_damp',     True)
+        temperature = kwargs.pop('temperature',         1.0)  
+        regularizer = kwargs.pop('regularizer',        None)
+       
+        if type(regularizer) == str:
+            self.regularizer = cf.eval_in_module(regularizer, Regularizers)
+        else:
+            self.regularizer = copy.deepcopy(regularizer) # インスタンス分離のために必須
+
+        self.causality = causality
+        self.softmax = Activators.Softmax(temperature=temperature)
+        self.DO = Dropout()
+        self.iter = 0
+        self.loss = 0
+        self.tril = None # causalityの制御のマスク
+        self.mask = None # 無効トークンのマスク
+       
+    def __forward__(self, q, k, v, *, mask=None, dropout=0.0):
+        self.q, self.k, self.v = q, k, v
+        B,hq,Tq,Hq = q.shape
+        Bk,hk,Tk,Hk = k.shape
+        Bv,hv,Tv,Hv = v.shape
+        
+        if B != Bk or B != Bv or Tk != Tv:
+            raise ValueError("q, k, v batch sizes and k, v sequence lengths must match")
+        if Hq != Hk:
+            raise ValueError(f"q and k head_dim must be equal: Hq={Hq}, Hk={Hk}")
+
+        if hq % hk != 0:
+            raise ValueError(
+                f"q_head must be divisible by k_head: q_head={hq}, k_head={hk}")
+        if hq % hv != 0:
+            raise ValueError(
+                f"q_head must be divisible by v_head: q_head={hq}, v_head={hv}")
+
+        a = snp.matmul(
+            q.reshape(B,hk,hq//hk,Tq,Hq), k.transpose(0,1,3,2)[:,:,None,:,:])
+        a = a.reshape(B,hq,Tq,Tk)   # (B,hk,hq//hk,Tq,Tk)->(B,hq,Tq,Tk)
+
+        if self.score_damp: 
+            a *= np.array(Hk ** -0.5, dtype=a.dtype) # Hk==Hq
+
+        if self.causality: # 時間の前後関係の保証
+            if self.tril is not None and self.tril.shape[-2:]==(Tq,Tk):
+                pass
+            elif Tq==Tk:
+                self.tril = np.tril(np.ones((1,1,Tq,Tk), dtype=Config.dtype))
+                                                   #[None, None, :, :]
+            else:
+                raise Exception(f"causality cannot be applied" + self.__class__.__name__)
+            a += (self.tril - 1.0) * snp.inf
+       
+        if mask is None:   # 無効トークンの処理 
+            self.mask = None
+        elif mask.shape==(B, Tk):
+            self.mask = mask.astype(a.dtype)[:, None, None, :]       # (B,1,1,Tk)
+            a += (self.mask - 1.0) * snp.inf  # 無効個所は-inf
+        else:
+            raise ValueError(f"Mask shape {mask.shape} must be ({B}, {Tk})" \
+                           + self.__class__.__name__)
+       
+        a = self.softmax(a)
+        
+        if self.regularizer is not None: 
+            self.loss = self.regularizer.forward(a)
+
+        self.iter += 1 
+
+        a = self.DO.forward(a, dropout=dropout)
+
+        y = snp.matmul(a.reshape(B,hv,hq//hv,Tq,Tk) , v[:,:,None,:,:])
+        y = y.reshape(B,hq,Tq,Hv)    # (B,hv,hq//hv,Tq,Hv) -> (B,hq,Tq,Hv)
+
+        self.a = a                                   # attention_weight
+        return y                                     
+
+    def __backward__(self, gy):
+        q, k, v = self.q, self.k, self.v
+        a = self.a
+        B,hq,Tq,Hq = q.shape
+        Bk,hk,Tk,Hk = k.shape
+        Bv,hv,Tv,Hv = v.shape
+
+
+        ga = snp.matmul(
+            gy.reshape(B,hv,hq//hv,Tq,Hv), v.transpose(0,1,3,2)[:,:,None,:,:])             
+        ga = ga.reshape(B,hq,Tq,Tk)   # (B,hv,hq//hv,Tq,Tk) -> (B,hq,Tq,Tk)
+        
+        gv = snp.matmul(
+            a.reshape(B,hv,hq//hv,Tq,Tk).transpose(0,1,2,4,3), gy.reshape(B,hv,hq//hv,Tq,Hv))
+        gv = np.sum(gv, axis=2)       # goup方向(hq//hv)を加算
+ 
+        ga = self.DO.backward(ga)
+
+        if self.regularizer is not None:          
+            ga2 = self.regularizer.backward()
+            ga += ga2                 # 勾配加算率はregularizer側に設定
+        
+        ga = self.softmax.backward(ga)
+        if self.mask is not None:
+            ga *= self.mask
+        if self.causality:    
+            ga *= self.tril
+        if self.score_damp:
+            ga *= np.array(Hk ** -0.5, dtype=ga.dtype)
+
+        gq = snp.matmul(ga.reshape(B,hk,hq//hk,Tq,Tk), k[:,:,None,:,:])
+        gq = gq.reshape(B,hq,Tq,Hq)   # (B,hk,hq//hk,Tq,Hq) -> (B,hq,Tq,Hq)
+
+        gk = snp.matmul(
+            ga.reshape(B,hk,hq//hk,Tq,Tk).transpose(0,1,2,4,3), q.reshape(B,hk,hq//hk,Tq,Hq))
+        gk = np.sum(gk, axis=2)       # goup方向(hq//hk)を加算  
+
+
+        return gq, gk, gv
+
+
 class StatelessSoftmax:
     """ QueryChunkAttention用のSoftmax """
     def __init__(self, temperature=1.0, **kwargs):
@@ -4701,7 +4712,7 @@ class StatelessSoftmax:
         return gx
 
 
-class QueryChunkAttentionUnit(AttentionUnit):
+class QueryChunkAttentionUnit_bkup(AttentionUnit_bkup):
     def __init__(self, head=1, **kwargs):
         self.chunk_size = kwargs.pop('chunk_size', None)
         temperature = kwargs.pop('temperature', 1.0)
@@ -4919,6 +4930,195 @@ class QueryChunkAttentionUnit(AttentionUnit):
         gv = gv.transpose(0,2,1,3).reshape(B,Tv,Cv) # (B,hv,Tv,Hv)->(B,Tv,Cv)
         return gq, gk, gv
 
+
+class QueryChunkAttentionCore(AttentionCore):
+    """ QueryChunk Attention演算とその微分（入出力は B,h,T,H） """
+    def __init__(self, **kwargs):
+        self.chunk_size = kwargs.pop('chunk_size', None)
+        temperature = kwargs.pop('temperature', 1.0)
+        super().__init__(**kwargs)
+        self.softmax = StatelessSoftmax(temperature=temperature)
+        self.DO = StatelessDropout()
+       
+    def __forward__(self, q, k, v, *, mask=None, dropout=0.0):
+        self.q, self.k, self.v = q, k, v
+        B,hq,Tq,Hq = q.shape
+        Bk,hk,Tk,Hk = k.shape
+        Bv,hv,Tv,Hv = v.shape
+
+        if B != Bk or B != Bv or Tk != Tv:
+            raise ValueError("q, k, v batch sizes and k, v sequence lengths must match")
+        if Hq != Hk:
+            raise ValueError(f"q and k head_dim must be equal: Hq={Hq}, Hk={Hk}")
+
+        if hq % hk != 0:
+            raise ValueError(
+                f"q_head must be divisible by k_head: q_head={hq}, k_head={hk}")
+        if hq % hv != 0:
+            raise ValueError(
+                f"q_head must be divisible by v_head: q_head={hq}, v_head={hv}")
+
+        q = q.reshape(B,hk,hq//hk,Tq,Hq)
+        kt = k.transpose(0,1,3,2)[:,:,None,:,:]
+
+        chunk_size = Tq if self.chunk_size is None else self.chunk_size
+        invrootH = np.array(Hk ** -0.5, dtype=Config.dtype)
+
+        if self.causality:
+            if Tq != Tk:
+                raise Exception(
+                    f"causality cannot be applied" + self.__class__.__name__)
+            self.tril = np.empty((1,1,Tq,Tk), dtype=Config.dtype)
+    
+        if mask is None:   # 無効トークンの処理
+            self.mask = None
+        elif mask.shape == (B, Tk):
+            self.mask = mask.astype(q.dtype)[:,None,None,:] # (B,1,1,Tk)
+        else:
+            raise ValueError(
+                f"Mask shape {mask.shape} must be ({B}, {Tk})"
+                + self.__class__.__name__)
+
+        dropout_mx = 1
+        if dropout > 0:
+            dropout_mx = np.random.rand(B,hq,Tq,Tk) > dropout
+        self.dropout = dropout
+        self.dropout_mx = dropout_mx
+
+        if self.regularizer is not None:
+            a_soft = np.empty((B,hq,Tq,Tk), dtype=Config.dtype)
+        else:
+            a_soft = None
+
+        y = np.empty((B,hq,Tq,Hv), dtype=Config.dtype)
+        for i in range(0, Tq, chunk_size):
+            j = min(i + chunk_size, Tq)
+            a_chunk = snp.matmul(q[:,:,:,i:j,:], kt)
+            a_chunk = a_chunk.reshape(B,hq,j-i,Tk)
+
+            if self.score_damp:
+                a_chunk *= invrootH
+
+            if self.causality:
+                tril_chunk = np.tri(j-i, Tk, k=i, dtype=Config.dtype)[None, None, :, :]
+                self.tril[:,:,i:j,:] = tril_chunk
+                a_chunk += (tril_chunk - 1.0) * snp.inf
+                
+            if self.mask is not None:
+                a_chunk += (self.mask - 1.0) * snp.inf # 無効個所は-inf
+
+            a_soft_chunk = self.softmax(a_chunk)
+
+            if self.regularizer is not None:
+                a_soft[:,:,i:j,:] = a_soft_chunk
+
+            if dropout > 0:
+                dropout_mx_chunk = dropout_mx[:,:,i:j,:]
+            else:
+                dropout_mx_chunk = 1
+                
+            a_drop_chunk = self.DO.forward(
+                a_soft_chunk, dropout_mx_chunk, dropout=dropout)
+
+            y_chunk = snp.matmul(a_drop_chunk.reshape(B,hv,hq//hv,j-i,Tk), v[:,:,None,:,:])
+            y_chunk = y_chunk.reshape(B,hq,j-i,Hv)
+
+            y[:,:,i:j,:] = y_chunk
+
+        if self.regularizer is not None:
+            self.loss = self.regularizer.forward(a_soft)
+
+        self.iter += 1
+        return y                                      # (B,hq,Tq,Hv)
+
+    def __backward__(self, gy):
+        q, k, v = self.q, self.k, self.v
+        B,hq,Tq,Hq = q.shape
+        Bk,hk,Tk,Hk = k.shape
+        Bv,hv,Tv,Hv = v.shape
+
+        kt = k.transpose(0,1,3,2)[:,:,None,:,:]
+
+        dropout = self.dropout
+        dropout_mx = self.dropout_mx
+
+
+        invrootH = np.array(Hk ** -0.5, dtype=Config.dtype)
+        chunk_size = Tq if self.chunk_size is None else self.chunk_size
+
+        gq = np.empty_like(q)
+        gk = np.zeros_like(k)
+        gv = np.zeros_like(v)
+
+        ga2 = None
+        if self.regularizer is not None:
+            ga2 = self.regularizer.backward()
+            if getattr(ga2, 'ndim', 0) == 0:
+                ga2 = None
+
+        for i in range(0, Tq, chunk_size):
+            j = min(i + chunk_size, Tq)
+            # -- 順伝播再計算 --
+            a_chunk = snp.matmul(q.reshape(B,hk,hq//hk,Tq,Hq)[:,:,:,i:j,:], kt)
+            a_chunk = a_chunk.reshape(B,hq,j-i,Tk)
+
+            if self.score_damp:
+                a_chunk *= invrootH
+
+            if self.causality:
+                tril_chunk = np.tri(j-i, Tk, k=i, dtype=Config.dtype)[None,None,:,:]
+                self.tril[:,:,i:j,:] = tril_chunk
+                a_chunk += (tril_chunk - 1.0) * snp.inf
+                
+            if self.mask is not None:
+                a_chunk += (self.mask - 1.0) * snp.inf # 無効個所は-inf
+
+            a_soft_chunk = self.softmax(a_chunk)
+
+            if dropout > 0:
+                dropout_mx_chunk = dropout_mx[:,:,i:j,:]
+            else:
+                dropout_mx_chunk = 1
+
+            a_drop_chunk = self.DO.forward(a_soft_chunk, dropout_mx_chunk, dropout=dropout)
+
+            # -- 以下、逆伝播の計算 --
+            gy_chunk = gy[:,:,i:j,:]
+            ga_chunk = snp.matmul(
+                gy_chunk.reshape(B,hv,hq//hv,j-i,Hv), v.transpose(0,1,3,2)[:,:,None,:,:])
+            ga_chunk = ga_chunk.reshape(B,hq,j-i,Tk)
+
+            gv_chunk = snp.matmul(
+                a_drop_chunk.reshape(B,hv,hq//hv,j-i,Tk).transpose(0,1,2,4,3),
+                gy_chunk.reshape(B,hv,hq//hv,j-i,Hv))
+                                 
+            gv += np.sum(gv_chunk, axis=2)
+
+            ga_chunk = self.DO.backward(ga_chunk, dropout_mx_chunk, dropout=dropout)
+
+            if ga2 is not None:
+                ga_chunk += ga2[:,:,i:j,:]
+
+            ga_chunk = self.softmax.backward(ga_chunk, a_soft_chunk)
+
+            # maskとcausalityとscore_damp
+            if self.mask is not None:
+                ga_chunk *= self.mask
+            if self.causality:
+                ga_chunk *= tril_chunk
+            if self.score_damp:
+                ga_chunk *= invrootH
+
+            gq_chunk = snp.matmul(ga_chunk.reshape(B,hk,hq//hk,j-i,Tk), k[:,:,None,:,:])
+            gq[:,:,i:j,:] = gq_chunk.reshape(B,hq,j-i,Hq)
+            
+            gk_chunk = snp.matmul(ga_chunk.reshape(B,hk,hq//hk,j-i,Tk).transpose(0,1,2,4,3),
+                                 q.reshape(B,hk,hq//hk,Tq,Hq)[:,:,:,i:j,:])
+            gk += np.sum(gk_chunk, axis=2) 
+
+        return gq, gk, gv
+
+
 #### 時系列データをまとめて処理する Attention層 ############################
 # q:入力 query、x:入力 keyとvalue、y:出力、w:attention_weight
 # query に一致する key を探して、その key に対応する value を出力する
@@ -4930,21 +5130,25 @@ class QueryChunkAttentionUnit(AttentionUnit):
 class SimpleAttentionLayer(Function):
     """
     入力はx:key&valueとq:query　　　　
-    このLayerはAttentionUnitをそのまま使う　
+    このLayerはAttentionCoreを使う　
 
     """
     def __init__(self, *configuration, **kwargs):
         super().__init__()
-        self.unit = AttentionUnit()
+        self.unit = AttentionCore()
         print('Initialize', self.__class__.__name__)
         
     def __forward__(self, x, q, *, dropout=0.0):
-        return self.unit.forward(q, x, x, dropout=dropout) # keyとvalueは同じものを与える
+        q = q[:, None, :, :] # (B,Tq,C) -> (B,1,Tq,C)
+        x = x[:, None, :, :] # (B,Tk,C) -> (B,1,Tk,C)
+        y = self.unit.forward(q, x, x, dropout=dropout) # keyとvalueは同じものを与える
+        return y[:, 0, :, :] # (B,1,Tq,C) -> (B,Tq,C)
 
     def __backward__(self, grad_y):       # grad_yは下流から受け取る勾配
+        grad_y = grad_y[:, None, :, :] # (B,Tq,C) -> (B,1,Tq,C)
         grad_q, grad_k, grad_v = self.unit.backward(grad_y)
         grad_x = grad_k + grad_v          # keyとvalueに同じものを与えたことに対応
-        return grad_x, grad_q
+        return grad_x[:, 0, :, :], grad_q[:, 0, :, :] # ヘッド軸を除去
 
 
 class SelfAttention(Function):
@@ -4984,15 +5188,19 @@ class SelfAttention(Function):
 
         causality = kwargs.pop('causality', False)
 
+        rope = kwargs.get('rope', False)
+        rope_base = kwargs.get('rope_base', 10000.0)
+        rope_mode = kwargs.get('rope_mode', 'interleaved')
+        self.rope = RoPE(base=rope_base, mode=rope_mode) if rope else None
+
+        core_options = kwargs.copy()
+        for name in ('rope', 'rope_base', 'rope_mode'):
+            core_options.pop(name, None)
         if chunk_size is None:
-            self.attention = AttentionUnit(
-                head=n_head, causality=causality, **kwargs)
+            self.attention = AttentionCore(causality=causality, **core_options)
         else:
-            self.attention = QueryChunkAttentionUnit(
-                head=n_head, causality=causality,
-                chunk_size=chunk_size, **kwargs)
-                     #scale=scale, temperature=temperature,
-                     #entropy_decay=entropy_decay)
+            self.attention = QueryChunkAttentionCore(
+                causality=causality, chunk_size=chunk_size, **core_options)
 
         self.linear_o = LinearLayer(matmul=True, bias=bias_o,
                                     #scale=True,
@@ -5041,31 +5249,57 @@ class SelfAttention(Function):
             self.fix_configuration(x.shape)
         emb_dim, head_dim, n_head = self.config
         hq, hk, hv = n_head
-        z = self.linear_i.forward(x)
-        # zをhq*head_dimと(hq+hk)*head_dimの2か所で切って3分割する
-        query, key, value = np.split(z, [hq*head_dim, (hq+hk)*head_dim], axis=-1) 
+        z = self.linear_i.forward(x) # (B,T,(hq+hk+hv)*head_dim)
+        B, T, _ = z.shape
+        # QKV分割とヘッド分割: (B,T,h*H) -> (B,T,h,H)
+        q, k, v = np.split(z, [hq*head_dim, (hq+hk)*head_dim], axis=-1)
+        q = q.reshape(B,T,hq,head_dim)
+        k = k.reshape(B,T,hk,head_dim)
+        v = v.reshape(B,T,hv,head_dim)
+
         if self.q_norm is not None:
-            B, T, _ = query.shape
-            query = self.q_norm.forward(query.reshape(B, T, hq, head_dim)).reshape(B, T, -1)
-            key = self.k_norm.forward(key.reshape(B, T, hk, head_dim)).reshape(B, T, -1)
-        y = self.attention.forward(query, key, value, mask=mask, dropout=dropout)
+            q = self.q_norm.forward(q)
+            k = self.k_norm.forward(k)
+
+        # Attentionの内部形状: (B,T,h,H) -> (B,h,T,H)
+        q = q.transpose(0,2,1,3)
+        k = k.transpose(0,2,1,3)
+        v = v.transpose(0,2,1,3)
+        if self.rope is not None:
+            q, k = self.rope(q, k)
+
+        y = self.attention.forward(q, k, v, mask=mask, dropout=dropout)
+        # ヘッド統合: (B,hq,T,H) -> (B,T,hq*H)
+        y = y.transpose(0,2,1,3).reshape(B,T,hq*head_dim)
         y = self.linear_o.forward(y)
         y = self.DO.forward(y, dropout=dropout)
         self.y = y
         return y
 
     def __backward__(self, gy, flush=True):
+        _, head_dim, n_head = self.config
+        hq, hk, hv = n_head
         gx = self.DO.backward(gy)
         gx = self.linear_o.backward(gx, flush=flush)
+        B, T, _ = gx.shape
+        # ヘッド統合の逆: (B,T,hq*H) -> (B,hq,T,H)
+        gx = gx.reshape(B,T,hq,head_dim).transpose(0,2,1,3)
         gq, gk, gv = self.attention.backward(gx)
+        if self.rope is not None:
+            gq, gk = self.rope.backward(gq, gk)
+
+        # (B,h,T,H) -> (B,T,h,H)
+        gq = gq.transpose(0,2,1,3)
+        gk = gk.transpose(0,2,1,3)
+        gv = gv.transpose(0,2,1,3)
         if self.q_norm is not None:
-            _, head_dim, n_head = self.config
-            hq, hk, hv = n_head
-            B, T, _ = gq.shape
-            gq = self.q_norm.backward(gq.reshape(B, T, hq, head_dim), flush=flush)
-            gq = gq.reshape(B, T, -1)
-            gk = self.k_norm.backward(gk.reshape(B, T, hk, head_dim), flush=flush)
-            gk = gk.reshape(B, T, -1)
+            gq = self.q_norm.backward(gq, flush=flush)
+            gk = self.k_norm.backward(gk, flush=flush)
+
+        # ヘッド分割の逆: (B,T,h,H) -> (B,T,h*H)
+        gq = gq.reshape(B,T,hq*head_dim)
+        gk = gk.reshape(B,T,hk*head_dim)
+        gv = gv.reshape(B,T,hv*head_dim)
         gz = np.concatenate([gq, gk, gv], axis=-1)
         gx = self.linear_i.backward(gz, flush=flush)
         return gx
@@ -5100,16 +5334,14 @@ class MultiHeadSelfAttention2(Function):
         super().__init__()
         if emb_dim is not None and head_dim is None:
             head_dim = emb_dim // n_head
-        else:
-            head_dim, head_dim = None, None
         self.config = emb_dim, head_dim, n_head
         print('Initialize', self.__class__.__name__, self.config)
-        # linear_iとlinear_oのconfigはfix_configurationで設定
+        # LinearLayerのconfigはfix_configurationで設定
         self.linear_q = LinearLayer(matmul=True, bias=False, optimize=optimize, **kwargs)
         self.linear_k = LinearLayer(matmul=True, bias=False, optimize=optimize, **kwargs)
         self.linear_v = LinearLayer(matmul=True, bias=False, optimize=optimize, **kwargs)
         self.attention = [
-            AttentionUnit(causality='tri', scale=scale, temperature=temperature)
+            AttentionCore(causality=True, score_damp=scale, temperature=temperature)
             for _ in range(n_head)]
         self.linear_o = LinearLayer(matmul=True, bias=True, optimize=optimize, **kwargs)
         self.DO = Dropout()
@@ -5148,10 +5380,11 @@ class MultiHeadSelfAttention2(Function):
         query = np.split(query, n_head, axis=-1)
         key   = np.split(key,   n_head, axis=-1)
         value = np.split(value, n_head, axis=-1)
-        # 各ヘッド独立　　　　
-        y = [a.forward(q, k, v, dropout=dropout) for a, q, k, v \
-                       in zip(self.attention, query, key, value)] 
-        # 各ヘッド出力を併合して出力層へ
+        # 各ヘッド独立: (B,T,H) -> (B,1,T,H) -> (B,T,H)
+        y = [a.forward(q[:,None,:,:], k[:,None,:,:], v[:,None,:,:],
+                       dropout=dropout)[:,0,:,:]
+             for a, q, k, v in zip(self.attention, query, key, value)]
+        # 各ヘッド出力を併合: (B,T,H) * n_head -> (B,T,C)
         y = np.concatenate(y, axis=-1)
         y = self.linear_o.forward(y)
         y = self.DO.forward(y, dropout=dropout)
@@ -5164,11 +5397,13 @@ class MultiHeadSelfAttention2(Function):
         gz = self.linear_o.backward(gz)
         gz = np.split(gz, n_head, axis=-1)
         
-        gqkv = [a.backward(gzi) for a, gzi in zip(self.attention, gz)]
+        # 各ヘッド独立: (B,T,H) -> (B,1,T,H)
+        gqkv = [a.backward(gzi[:,None,:,:]) for a, gzi in zip(self.attention, gz)]
 
-        gq = np.concatenate([g[0] for g in gqkv], axis=-1)
-        gk = np.concatenate([g[1] for g in gqkv], axis=-1)
-        gv = np.concatenate([g[2] for g in gqkv], axis=-1)
+        # ヘッド軸の除去と併合: (B,1,T,H) * n_head -> (B,T,C)
+        gq = np.concatenate([g[0][:,0,:,:] for g in gqkv], axis=-1)
+        gk = np.concatenate([g[1][:,0,:,:] for g in gqkv], axis=-1)
+        gv = np.concatenate([g[2][:,0,:,:] for g in gqkv], axis=-1)
                
         gq = self.linear_q.backward(gq)
         gk = self.linear_k.backward(gk)
@@ -5183,16 +5418,22 @@ class MultiHeadSelfAttention2(Function):
         self.linear_o.update(eta=eta, **kwargs)
 
     def entropy(self):
-        return [sa.entropy for sa in self.attention]
+        # Dropout適用前のAttention確率から各ヘッドの平均Entropyを求める。
+        e_head = []
+        for a in self.attention:
+            p = a.softmax.y
+            if p.dtype == np.dtype('float16'):
+                p = p.astype('float32')
+            log_p = np.log(np.where(p > 0, p, 1.0))
+            e_head.append(-np.sum(p * log_p, axis=-1).mean())
+        return e_head
 
     def entropy_std_and_range(self):
-        e_head = np.array([sa.attention.entropy for sa in self.attention])
-        #print(e_head.shape) 
+        e_head = np.stack(self.entropy())
         e_std = np.std(e_head)
         e_rng = np.max(e_head) - np.min(e_head)
-        #print(f'[Entropy] std={e_std:.4f}, range={e_rng:.4f}')
         return e_std, e_rng
-        
+
 class SpatialSelfAttention(Function):
     """ 画像データを処理するAttention機構 """
     def __init__(self, n_head=1, scale=1.0, **kwargs):
@@ -5303,7 +5544,15 @@ class ContextualSelfAttention(Function):
         optimize = kwargs.pop('optimize', 'SGD')
         self.optimizer_q = cf.eval_in_module(optimize, Optimizers, **kwargs)
         # Attentionとdebug_mode
-        self.attention = AttentionUnit(head=n_head)
+        if isinstance(n_head, int):
+            self.head = n_head, n_head, n_head
+        elif isinstance(n_head, (tuple, list)) and len(n_head) == 2:
+            self.head = n_head[0], n_head[1], n_head[1]
+        elif isinstance(n_head, (tuple, list)) and len(n_head) == 3:
+            self.head = n_head[0], n_head[1], n_head[2]
+        else:
+            raise ValueError("n_head must be int or (q_head, kv_head) or (q_head, k_head, v_head)")
+        self.attention = AttentionCore()
         self.debug_mode = kwargs.pop('debug_mode',  False)
        
     def fix_configuration(self, shape):
@@ -5339,24 +5588,36 @@ class ContextualSelfAttention(Function):
             #print(self.__class__.__name__, '.input.shape', x.shape)
             self.fix_configuration(x.shape)
         m, n = self.config
-        B, _, _ = x.shape
+        B, T, _ = x.shape
+        hq, hk, hv = self.head
         
         v = self.linear_v.forward(x) if self.linear_v is not None else x
         k = self.linear_k.forward(x) if self.linear_k is not None else x
         q = np.broadcast_to(self.q, (B, 1, n))
        
+        # ヘッド分割: (B,T,C) -> (B,h,T,H), QueryはTq=1
+        q = q.reshape(B,1,hq,n//hq).transpose(0,2,1,3)
+        k = k.reshape(B,T,hk,k.shape[-1]//hk).transpose(0,2,1,3)
+        v = v.reshape(B,T,hv,v.shape[-1]//hv).transpose(0,2,1,3)
         y = self.attention.forward(q, k, v, dropout=dropout)
-        y = y.reshape(B, n)
+        # ヘッド統合とQuery系列軸の除去: (B,hq,1,Hv) -> (B,n)
+        y = y.transpose(0,2,1,3).reshape(B, n)
         return y
 
     def __backward__(self, gy):
         x = self.x
         m, n = self.config
-        B, _, _ = x.shape
+        B, T, _ = x.shape
+        hq, hk, hv = self.head
 
-        gy = gy.reshape(B, 1, n)
-
+        # ヘッド統合の逆: (B,n) -> (B,hq,1,Hv)
+        gy = gy.reshape(B,1,hq,n//hq).transpose(0,2,1,3)
         gq, gk, gv = self.attention.backward(gy)
+
+        # ヘッド分割の逆: (B,h,T,H) -> (B,T,C)
+        gq = gq.transpose(0,2,1,3).reshape(B,1,n)
+        gk = gk.transpose(0,2,1,3).reshape(B,T,-1)
+        gv = gv.transpose(0,2,1,3).reshape(B,T,-1)
 
         self.grad_q = np.sum(gq, axis=0, keepdims=True)
                                                 # (B,1,H)->(1,1,H) forwardでのBCに対応
@@ -5365,69 +5626,6 @@ class ContextualSelfAttention(Function):
         gxv = self.linear_v.backward(gv) if self.linear_v is not None else gv
         gx = gxk + gxv
 
-        return gx
-    
-class ContextualSelfAttention_bkup(Function):
-    """
-    時系列入力xに対してコンテキストベクトルyを返す
-    即ち、入力の時系列に並ぶものの重要なことを抽出して文脈とする
-    この操作では、keyとvalueは必要だがqueryは何でも良い．　　　
-    なぜならば、出力y(コンテクスト)は入力xに応じて決まれば良いのだから．
-    そこでqueryは入力xによらないパラメタとして用意する．
-         
-    """
-    def __init__(self, *configuration, **kwargs):
-        super().__init__()
-        if len(configuration) == 2:
-            m, n = configuration
-        if len(configuration) == 1:
-            m = None; n, = configuration
-        self.config = m, n
-        self.attention = AttentionUnit(scale=True)
-        self.dot_linear = F.MatMulLinear()
-        self.parameters = ParametersForContextualSelfAttention(self, **kwargs)
-       
-    def fix_configuration(self, shape):
-        self.config = shape[-1], self.config[1]
-        print(self.__class__.__name__, 'fix_configuration', shape, self.config)
-
-    def update(self, eta=0.001, **kwargs):
-        self.parameters.update(eta=eta, **kwargs)
-
-    def get_parameter_size(self):
-        m, n = self.config
-        return m, n
-
-    def __forward__(self, x):
-        if None in self.config:
-            #print(self.__class__.__name__, '.input.shape', x.shape)
-            self.fix_configuration(x.shape)
-
-        w, b, q = self.parameters()    
-        m, n = self.config # m, n = H ベクトルサイズ
-        B, T, _ = x.shape
-        self.x = x
-        # 入力xからkeyを生成 keyの形状 (B, T, H)
-        self.k = self.dot_linear.forward(x, w, b) # (B,T,H)
-        y = self.attention.forward(np.broadcast_to(q, (B, 1, n)), self.k, x)
-        y = y.reshape(B, n)
-        return y
-
-    def __backward__(self, gy):
-        x = self.x
-        m, n = self.config
-        B, _, _ = x.shape
-
-        gy = gy.reshape(B, 1, n)
-        gq, gk, gv = self.attention.backward(gy) 
-        grad_q = np.sum(gq, axis=0, keepdims=True)
-                                             # (B,1,H)->(1,1,H) forwardでのBCに対応
-
-        # keyの逆伝播
-        gx2, grad_w, grad_b = self.dot_linear.backward(gk)
-        gx += gx2
-
-        self.parameters.set_gradient(grad_w, grad_b, grad_q)
         return gx
     
 
