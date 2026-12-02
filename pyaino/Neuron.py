@@ -4590,7 +4590,7 @@ class AttentionCore(Function):
        
     def __forward__(self, q, k, v, *, mask=None, dropout=0.0):
         self.q, self.k, self.v = q, k, v
-        B,hq,Tq,Hq = q.shape
+        B, hq,Tq,Hq = q.shape
         Bk,hk,Tk,Hk = k.shape
         Bv,hv,Tv,Hv = v.shape
         
@@ -4650,17 +4650,17 @@ class AttentionCore(Function):
     def __backward__(self, gy):
         q, k, v = self.q, self.k, self.v
         a = self.a
-        B,hq,Tq,Hq = q.shape
+        B, hq,Tq,Hq = q.shape
         Bk,hk,Tk,Hk = k.shape
         Bv,hv,Tv,Hv = v.shape
 
 
-        ga = snp.matmul(
-            gy.reshape(B,hv,hq//hv,Tq,Hv), v.transpose(0,1,3,2)[:,:,None,:,:])             
+        ga = snp.matmul(gy.reshape(B,hv,hq//hv,Tq,Hv),
+                        v.transpose(0,1,3,2)[:,:,None,:,:])             
         ga = ga.reshape(B,hq,Tq,Tk)   # (B,hv,hq//hv,Tq,Tk) -> (B,hq,Tq,Tk)
         
-        gv = snp.matmul(
-            a.reshape(B,hv,hq//hv,Tq,Tk).transpose(0,1,2,4,3), gy.reshape(B,hv,hq//hv,Tq,Hv))
+        gv = snp.matmul(a.reshape(B,hv,hq//hv,Tq,Tk).transpose(0,1,2,4,3),
+                        gy.reshape(B,hv,hq//hv,Tq,Hv))
         gv = np.sum(gv, axis=2)       # goup方向(hq//hv)を加算
  
         ga = self.DO.backward(ga)
@@ -4680,8 +4680,8 @@ class AttentionCore(Function):
         gq = snp.matmul(ga.reshape(B,hk,hq//hk,Tq,Tk), k[:,:,None,:,:])
         gq = gq.reshape(B,hq,Tq,Hq)   # (B,hk,hq//hk,Tq,Hq) -> (B,hq,Tq,Hq)
 
-        gk = snp.matmul(
-            ga.reshape(B,hk,hq//hk,Tq,Tk).transpose(0,1,2,4,3), q.reshape(B,hk,hq//hk,Tq,Hq))
+        gk = snp.matmul(ga.reshape(B,hk,hq//hk,Tq,Tk).transpose(0,1,2,4,3),
+                        q.reshape(B,hk,hq//hk,Tq,Hq))
         gk = np.sum(gk, axis=2)       # goup方向(hq//hk)を加算  
 
 
@@ -4691,27 +4691,38 @@ class AttentionCore(Function):
 class StatelessSoftmax:
     """ QueryChunkAttention用のSoftmax """
     def __init__(self, temperature=1.0, **kwargs):
-        self.temperature = np.array(temperature, dtype=Config.dtype) # 型昇格防止
+        self.temperature = np.array(temperature, dtype=Config.dtype)
+        self.lowp = np.dtype(Config.dtype).name in ('float16', 'bfloat16')
 
     def forward(self, x):
-        x = x / self.temperature   # 温度スケーリング
-        max_x = np.max(x, axis=-1, keepdims=True) 
-        exp_a = np.exp(x - max_x)  # オーバーフロー対策
-        sum_exp_a = snp.sum(exp_a, axis=-1, keepdims=True)  
-        y = exp_a / (sum_exp_a + 1e-7)
-        return y
+        v = x.astype('float32') if self.lowp else x
+        v = v / self.temperature
+        max_v = np.max(v, axis=-1, keepdims=True)
+        exp_a = np.exp(v - max_v)
+        del v
+        sum_exp_a = snp.sum(exp_a, axis=-1, keepdims=True)
+        y = exp_a / sum_exp_a
+        return y.astype(Config.dtype, copy=False)
 
     def __call__(self, *args, **kwargs):
         return self.forward(*args, **kwargs)
 
-    def backward(self, gy, y): 
-        gx = y * gy
+    def backward(self, gy, y):
+        if self.lowp:
+            y = y.astype('float32')
+            y /= snp.sum(y, axis=-1, keepdims=True)
+            g = gy.astype('float32')
+        else:
+            g = gy
+
+        gx = y * g
         sumdx = snp.sum(gx, axis=-1, keepdims=True)
         gx -= y * sumdx
-        gx /= self.temperature # 温度スケーリング
-        return gx
+        gx /= self.temperature
 
+        return gx.astype(Config.dtype, copy=False)
 
+    
 class QueryChunkAttentionUnit_bkup(AttentionUnit_bkup):
     def __init__(self, head=1, **kwargs):
         self.chunk_size = kwargs.pop('chunk_size', None)
@@ -4942,7 +4953,7 @@ class QueryChunkAttentionCore(AttentionCore):
        
     def __forward__(self, q, k, v, *, mask=None, dropout=0.0):
         self.q, self.k, self.v = q, k, v
-        B,hq,Tq,Hq = q.shape
+        B, hq,Tq,Hq = q.shape
         Bk,hk,Tk,Hk = k.shape
         Bv,hv,Tv,Hv = v.shape
 
@@ -5033,7 +5044,7 @@ class QueryChunkAttentionCore(AttentionCore):
 
     def __backward__(self, gy):
         q, k, v = self.q, self.k, self.v
-        B,hq,Tq,Hq = q.shape
+        B, hq,Tq,Hq = q.shape
         Bk,hk,Tk,Hk = k.shape
         Bv,hv,Tv,Hv = v.shape
 
