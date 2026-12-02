@@ -6,9 +6,9 @@ Extends test_qknorm_selfattention.py (REV2):
   - comprehensive finite differences for SelfAttention x, q_gamma, k_gamma;
   - verifies Q/K gamma update from SelfAttention.update().
 
-Run: python test_qknorm_selfattention_REV3.py
+Run: python test_SelfAttention_QKnorm_core.py
 No torch, transformers or additional packages required. Uses Config.np, as pyaino does.
-Requires the *already applied* SelfAttention dimension-generalization and QK-Norm patches.
+Requires the AttentionCore-based SelfAttention (20261202).
 """
 from pyaino.Config import *
 from pyaino.Neuron import MultiHeadSelfAttention, RMSNormalization
@@ -105,12 +105,23 @@ def exercise(name, *, rope=False, chunk_size=None):
     qnorm.gamma[...] = qgamma.reshape(qnorm.gamma.shape)
     knorm.gamma[...] = kgamma.reshape(knorm.gamma.shape)
 
-    # Reference Q/K RMSNorm inserted just before existing AttentionUnit.
+    # Independent Q/K RMSNorm reference, followed by RoPE and AttentionCore.
     z = model.linear_i.forward(x)
-    q, k, v = np.split(z, [16, 24], axis=-1)
-    q = head_reference(q, qgamma, 4, 4)
-    k = head_reference(k, kgamma, 2, 4)
-    y_ref = model.linear_o.forward(model.attention.forward(q, k, v, dropout=0.))
+    B, T, _ = z.shape
+    _, H, (hq, hk, hv) = model.config
+    q, k, v = np.split(z, [hq*H, (hq+hk)*H], axis=-1)
+    q = head_reference(q, qgamma, hq, H)
+    k = head_reference(k, kgamma, hk, H)
+
+    # AttentionCore takes (B, h, T, H); RoPE is now outside the Core.
+    q = q.reshape(B, T, hq, H).transpose(0, 2, 1, 3)
+    k = k.reshape(B, T, hk, H).transpose(0, 2, 1, 3)
+    v = v.reshape(B, T, hv, H).transpose(0, 2, 1, 3)
+    if model.rope is not None:
+        q, k = model.rope(q, k)
+    y_ref = model.attention.forward(q, k, v, dropout=0.)
+    y_ref = y_ref.transpose(0, 2, 1, 3).reshape(B, T, hq*H)
+    y_ref = model.linear_o.forward(y_ref)
     y = model.forward(x, dropout=0.)
     max_y = assert_close(name + '/headwise forward', y, y_ref)
 
