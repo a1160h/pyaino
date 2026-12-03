@@ -4587,8 +4587,9 @@ class AttentionCore(Function):
         self.loss = 0
         self.tril = None # causalityの制御のマスク
         self.mask = None # 無効トークンのマスク
+        self.offset = None # Kの開始位置に対するQの開始位置
        
-    def __forward__(self, q, k, v, *, mask=None, dropout=0.0):
+    def __forward__(self, q, k, v, *, mask=None, dropout=0.0, offset=0):
         self.q, self.k, self.v = q, k, v
         B, hq,Tq,Hq = q.shape
         Bk,hk,Tk,Hk = k.shape
@@ -4614,13 +4615,12 @@ class AttentionCore(Function):
             a *= np.array(Hk ** -0.5, dtype=a.dtype) # Hk==Hq
 
         if self.causality: # 時間の前後関係の保証
-            if self.tril is not None and self.tril.shape[-2:]==(Tq,Tk):
-                pass
-            elif Tq==Tk:
-                self.tril = np.tril(np.ones((1,1,Tq,Tk), dtype=Config.dtype))
-                                                   #[None, None, :, :]
-            else:
-                raise Exception(f"causality cannot be applied" + self.__class__.__name__)
+            if (self.tril is None
+                    or self.tril.shape[-2:] != (Tq, Tk)
+                    or self.offset != offset):
+                self.tril = np.tri(Tq, Tk, k=offset,
+                                   dtype=Config.dtype)[None,None,:,:]
+                self.offset = offset
             a += (self.tril - 1.0) * snp.inf
        
         if mask is None:   # 無効トークンの処理 
@@ -4951,7 +4951,7 @@ class QueryChunkAttentionCore(AttentionCore):
         self.softmax = StatelessSoftmax(temperature=temperature)
         self.DO = StatelessDropout()
        
-    def __forward__(self, q, k, v, *, mask=None, dropout=0.0):
+    def __forward__(self, q, k, v, *, mask=None, dropout=0.0, offset=0):
         self.q, self.k, self.v = q, k, v
         B, hq,Tq,Hq = q.shape
         Bk,hk,Tk,Hk = k.shape
@@ -4976,9 +4976,7 @@ class QueryChunkAttentionCore(AttentionCore):
         invrootH = np.array(Hk ** -0.5, dtype=Config.dtype)
 
         if self.causality:
-            if Tq != Tk:
-                raise Exception(
-                    f"causality cannot be applied" + self.__class__.__name__)
+            self.offset = offset
             self.tril = np.empty((1,1,Tq,Tk), dtype=Config.dtype)
     
         if mask is None:   # 無効トークンの処理
@@ -5011,7 +5009,7 @@ class QueryChunkAttentionCore(AttentionCore):
                 a_chunk *= invrootH
 
             if self.causality:
-                tril_chunk = np.tri(j-i, Tk, k=i, dtype=Config.dtype)[None, None, :, :]
+                tril_chunk = np.tri(j-i, Tk, k=offset+i, dtype=Config.dtype)[None, None, :, :]
                 self.tril[:,:,i:j,:] = tril_chunk
                 a_chunk += (tril_chunk - 1.0) * snp.inf
                 
@@ -5077,8 +5075,7 @@ class QueryChunkAttentionCore(AttentionCore):
                 a_chunk *= invrootH
 
             if self.causality:
-                tril_chunk = np.tri(j-i, Tk, k=i, dtype=Config.dtype)[None,None,:,:]
-                self.tril[:,:,i:j,:] = tril_chunk
+                tril_chunk = self.tril[:,:,i:j,:]
                 a_chunk += (tril_chunk - 1.0) * snp.inf
                 
             if self.mask is not None:
