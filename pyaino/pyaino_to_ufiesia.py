@@ -896,8 +896,9 @@ def audit_source(text: str, file_name: str, stable_names: set[str] | None = None
             if not (has_snp and isinstance(parent, ast.Attribute)
                     and parent.value is node and parent.attr in stable_names):
                 result.issues.append(f"unresolved safe_np reference at line {node.lineno}")
-        # np.inf は NumPy/CuPy 本来の無限大としても正当に使用される。
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "np" and node.attr in stable_names and node.attr != "inf":
+        # 元からある np 呼出しと snp からの誤変換は、変換後の AST だけでは区別できない。
+        # np に存在しない数値安定化関数だけをここで検出する。
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "np" and node.attr in {"sigmoid", "softplus"}:
             result.issues.append(f"numerical stability function incorrectly mapped to np at line {node.lineno}: {node.attr}")
         if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
                 and node.value.id == "Config" and node.attr == "inf"):

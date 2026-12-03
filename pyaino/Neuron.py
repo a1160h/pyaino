@@ -1,5 +1,5 @@
 ﻿# Neuron
-# 20261202 A.Inoue
+# 20261203 A.Inoue
 
 import copy
 import warnings
@@ -5277,7 +5277,8 @@ class SelfAttention(Function):
         k = k.transpose(0,2,1,3)
         v = v.transpose(0,2,1,3)
         if self.rope is not None:
-            q, k = self.rope(q, k)
+            #q, k = self.rope(q, k)
+            q[...], k[...] = self.rope(q, k) # インプレース更新
 
         y = self.attention.forward(q, k, v, mask=mask, dropout=dropout)
         # ヘッド統合: (B,hq,T,H) -> (B,T,hq*H)
