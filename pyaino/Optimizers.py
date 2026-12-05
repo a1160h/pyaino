@@ -1,5 +1,5 @@
 # Optimizers
-# 2026.06.16 A.Inoue
+# 20261204 A.Inoue
 
 from pyaino.Config import *
 import copy
@@ -19,10 +19,10 @@ class OptimizerBase:
     
     def __init__(self, **kwargs):
         # biasか？ -> 以下対象外: weight decay, weight clipping, spectral normalization 　　
-        self.bias = kwargs.pop('bias', False)         
+        self.is_bias = kwargs.pop('is_bias', False)         
         
         # weight decay : 0で無効
-        self.w_decay = None if self.bias else kwargs.pop('w_decay', None)  
+        self.w_decay = None if self.is_bias else kwargs.pop('w_decay', None)  
         
         # 勾配クリッピングは更新の際の指定による
         self.gradient_clipping = None #GradientClipping() 実行時につなぐ
@@ -48,7 +48,7 @@ class OptimizerBase:
 
         # SpectralNormalizationのksnを数値で指定
         spctrnorm = kwargs.pop('spctrnorm', None)
-        if spctrnorm is not None and not self.bias:
+        if spctrnorm is not None and not self.is_bias:
             self.spctrnorm = SpectralNormalization(power_iterations=spctrnorm)
             self.sn_sigma = None
         else:
@@ -58,7 +58,7 @@ class OptimizerBase:
         wghtclpng  = kwargs.pop('wghtclpng',  None)
         wghtclpng2 = kwargs.pop('wghtclpng2', None)
         self.wghtclpng = None
-        if self.bias:
+        if self.is_bias:
             pass
         elif wghtclpng  is not None: # wghtclpng > wghtclpng2
             self.wghtclpng = WeightClipping(wghtclpng)

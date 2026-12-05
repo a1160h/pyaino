@@ -1,5 +1,5 @@
 ﻿# Neuron
-# 20261203 A.Inoue
+# 20261204 A.Inoue
 
 import copy
 import warnings
@@ -317,10 +317,10 @@ class WeightsAndBiases:
         self.optimizer_w = cf.eval_in_module(optimize, Optimizers, **kwargs) # 最適化関数
         if self.bias:
             self.optimizer_b = \
-                cf.eval_in_module(optimize, Optimizers, bias=True, **kwargs) # w_decayなどの対象外
+                cf.eval_in_module(optimize, Optimizers, is_bias=True, **kwargs) # w_decayなどの対象外
         if self.scale:
             self.optimizer_g = \
-                cf.eval_in_module(optimize, Optimizers, bias=True, **kwargs) # w_decayなどの対象外
+                cf.eval_in_module(optimize, Optimizers, is_bias=True, **kwargs) # w_decayなどの対象外
         self.n_accum = 0 # 勾配蓄積の回数 
 
     def __call__(self):
@@ -463,11 +463,11 @@ class LinearLayer(Function):
         self.config = m, self.config[1]
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
 
-    def __forward__(self, x, **kwargs):           # kwargsは使わない
+    def __forward__(self, x, **kwargs):
         if None in self.config:
             #print(self.__class__.__name__, 'input.shape', x.shape)
             self.fix_configuration(x.shape)
-        x = self.prephase.forward(x)
+        x = self.prephase.forward(x, **kwargs)
         w, b, gamma = self.parameters()    
         y = self.dot_linear.forward(x, w, b, gamma)
         return y 
@@ -797,7 +797,8 @@ class LinearLayerCrossEntropy(LinearLayer):
         
         if None in self.config:
             self.fix_configuration(x.shape)
-        x = self.prephase.forward(x)
+        self.train = kwargs.get('train', False)
+        x = self.prephase.forward(x, train=self.train)
         w, b, gamma = self.parameters()
         m, n = self.config
         if self.tile_size is None:
@@ -870,7 +871,7 @@ class LinearLayerCrossEntropy(LinearLayer):
         kd = self.kd
         tau = self.tau
         q = self._kd_q
-        x = self.prephase.forward(x)
+        x = self.prephase.forward(x, train=self.train)
         
         grad_w = np.zeros_like(w)
         grad_b = np.zeros_like(b) if self.bias else None
@@ -1047,7 +1048,7 @@ class BaseLayer(Function):
           f"x.shape={self.original_x_shape} bad. May need to set 'full_connection=True'.")
             
 
-    def __forward__(self, x, residual=None, *, train=False, dropout=0.0):
+    def __forward__(self, x, residual=None, **kwargs):
         # 残差接続の有無と入力の対応チャック
         if self.use_residual:
             if residual is None:
@@ -1058,11 +1059,11 @@ class BaseLayer(Function):
 
         # 前処理
         x = self.align_config_and_input(x)
-        x = self.prephase.forward(x)
+        x = self.prephase.forward(x, **kwargs)
         # コアの順伝播
         y = self._forward(x)
         # 後処理
-        y = self.postphase.forward(y, residual=residual, train=train, dropout=dropout)
+        y = self.postphase.forward(y, residual=residual, **kwargs)
         y = self.align_output(y)
         return y    
             
@@ -1100,7 +1101,7 @@ class PrePhase(Function):
         normaffine      = kwargs.pop('normaffine', False) # 正規化のスケール＆バイアス
         activate        = kwargs.pop('activate',    None) # Pre-activation
         norm_option     = kwargs.copy()                   # 残りは正規化のオプション
-        activate_option = kwargs.copy()                   # 残りは活性化のオプション
+        norm_option['scale_and_bias'] = normaffine        # Norm側では引数scale_and_biasで受ける
 
         use_batchnorm = batchnorm is True and activate is not None
         use_layernorm = (layernorm == 'pre') \
@@ -1111,29 +1112,29 @@ class PrePhase(Function):
 
         elif use_batchnorm:
             if layer.typeid == 2 or normdim == '2d': 
-                self.Norm = BatchNorm2d(scale_and_bias=normaffine, **norm_option)
+                self.Norm = BatchNorm2d(**norm_option)
             elif layer.typeid == 1 or normdim == '1d':
-                self.Norm = BatchNorm1d(scale_and_bias=normaffine, **norm_option)
+                self.Norm = BatchNorm1d(**norm_option)
             else: # layer.typeid == 0 or normdim == '0d') 
-                self.Norm = BatchNormalization(scale_and_bias=normaffine, **norm_option)
+                self.Norm = BatchNormalization(**norm_option)
 
         elif use_layernorm:
             if layer.typeid == 2 or normdim == '2d': 
-                self.Norm = LayerNorm2d(scale_and_bias=normaffine, **norm_option)
+                self.Norm = LayerNorm2d(**norm_option)
             elif layer.typeid == 1 or normdim == '1d':
-                self.Norm = LayerNorm1d(scale_and_bias=normaffine, **norm_option)
+                self.Norm = LayerNorm1d(**norm_option)
             else: # layer.typeid == 0 or normdim == '0d') 
-                self.Norm = LayerNormalization(scale_and_bias=normaffine, **norm_option)
+                self.Norm = LayerNormalization(**norm_option)
 
         else:
             self.Norm = None
             
-        self.activator = cf.eval_in_module(activate, Activators, **activate_option) \
+        self.activator = cf.eval_in_module(activate, Activators, **kwargs) \
                          if activate is not None else None
         
-    def __forward__(self, x, *, train=False):
+    def __forward__(self, x, **kwargs):
         if self.Norm:
-            x = self.Norm.forward(x, train=train)      # バッチor層ノーマライゼーション
+            x = self.Norm.forward(x, train=kwargs.get('train', False))      # バッチor層ノーマライゼーション
         if self.activator:
             x = self.activator.forward(x)
         return x
@@ -1159,10 +1160,10 @@ class PostPhase(Function):
         layernorm         = kwargs.pop('layernorm',  False) # 層正規化の適用有無
         normdim           = kwargs.pop('normdim',     None) # 正規化の軸指定(2d)
         normaffine        = kwargs.pop('normaffine', False) # 正規化のスケール＆バイアス
-        activate_option   = kwargs.copy()                   # 残りは活性化のオプション
         norm_option       = kwargs.copy()                   # 残りは正規化のオプション
+        norm_option['scale_and_bias'] = normaffine          # Norm側では引数scale_and_biasで受ける
 
-        self.activator = cf.eval_in_module(activate, Activators, **activate_option) \
+        self.activator = cf.eval_in_module(activate, Activators, **kwargs) \
                          if activate is not None else None
 
         use_batchnorm = batchnorm is True and activate is not None
@@ -1173,19 +1174,19 @@ class PostPhase(Function):
             
         elif use_batchnorm:
             if layer.typeid == 2 or normdim == '2d': 
-                self.Norm = BatchNorm2d(scale_and_bias=normaffine, **norm_option)
+                self.Norm = BatchNorm2d(**norm_option)
             elif layer.typeid == 1 or normdim == '1d':
-                self.Norm = BatchNorm1d(scale_and_bias=normaffine, **norm_option)
+                self.Norm = BatchNorm1d(**norm_option)
             else: # layer.typeid == 0 or normdim == '0d') 
-                self.Norm = BatchNormalization(scale_and_bias=normaffine, **norm_option)
+                self.Norm = BatchNormalization(**norm_option)
                 
         elif use_layernorm:
             if layer.typeid == 2 or normdim == '2d': 
-                self.Norm = LayerNorm2d(scale_and_bias=normaffine, **norm_option)
+                self.Norm = LayerNorm2d(**norm_option)
             elif layer.typeid == 1 or normdim == '1d':
-                self.Norm = LayerNorm1d(scale_and_bias=normaffine, **norm_option)
+                self.Norm = LayerNorm1d(**norm_option)
             else: # layer.typeid == 0 or normdim == '0d') 
-                self.Norm = LayerNormalization(scale_and_bias=normaffine, **norm_option)
+                self.Norm = LayerNormalization(**norm_option)
                
         else:
             self.Norm = None
@@ -1196,9 +1197,9 @@ class PostPhase(Function):
         if self.Norm:
             self.Norm.update(eta=eta, **kwargs)
         
-    def __forward__(self, y, residual=None, *, train=False, dropout=0.0):
+    def __forward__(self, y, residual=None, **kwargs):
         if self.Norm:
-            y = self.Norm.forward(y, train=train)   # バッチor層ノーマライゼーション
+            y = self.Norm.forward(y, train=kwargs.get('train', False))   # バッチor層ノーマライゼーション
 
         if residual is not None:                       
             y = y + residual # 加算点（与えられたものはそのまま加える）
@@ -1207,7 +1208,7 @@ class PostPhase(Function):
             y = self.activator.forward(y)           # 活性化関数
 
         if self.DO:
-            y = self.DO.forward(y, dropout=dropout) # ドロップアウト
+            y = self.DO.forward(y, dropout=kwargs.get('dropout', 0.0)) # ドロップアウト
         return y    
         
     def __backward__(self, grad_y, flush=True, **kwargs):
@@ -1943,7 +1944,7 @@ class Pooling1dLayer(Function):
         self.unpooling = UnPooling1d(pool, self.method)
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
             
-    def __forward__(self, x, *, train=False, dropout=0.0):
+    def __forward__(self, x, **kwargs):
         self.x = x
         if None in self.config:
             #print(self.__class__.__name__, 'input.shape', x.shape)
@@ -1956,7 +1957,7 @@ class Pooling1dLayer(Function):
         img_pad = np.pad(x, [(0,0), (0,0), (pad, pdw)], 'constant')
         y, self.max_index = self.pooling(img_pad)
         if self.DO:
-            y = self.DO.forward(y, dropout=dropout)  # 形状は(B,C,Oh,Ow)
+            y = self.DO.forward(y, dropout=kwargs.pop('dropout', 0.0))  # 形状は(B,C,Oh,Ow)
         return y
 
     def __backward__(self, grad_y):
@@ -2011,7 +2012,7 @@ class UnPooling1dLayer(Function):
         self.pooling = Pooling1d(pool, Iw, self.method)
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
             
-    def __forward__(self, x, *, train=False, dropout=0.0, max_index=None):
+    def __forward__(self, x, *, max_index=None, **kwargs):
         self.x = x
         if None in self.config:
             #print(self.__class__.__name__, 'input.shape', x.shape)
@@ -2024,7 +2025,7 @@ class UnPooling1dLayer(Function):
         # 画像調整 トリミング
         y = y[:, :, pad:pad+Ow]                # y.shape=(B,C,Oh,Ow) 
         if self.DO:
-            y = self.DO.forward(y, dropout=dropout)  # 形状は(B,C,Oh,Ow)
+            y = self.DO.forward(y, dropout=kwargs.pop('dropout', 0.0))  # 形状は(B,C,Oh,Ow)
         return y
 
     def __backward__(self, grad_y):
@@ -2129,7 +2130,7 @@ class Pooling2dLayer(Function):
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
       
             
-    def __forward__(self, x, *, train=False, dropout=0.0):
+    def __forward__(self, x, **kwargs):
         self.x = x
         if None in self.config:
             #print(self.__class__.__name__, 'input.shape', x.shape)
@@ -2143,7 +2144,7 @@ class Pooling2dLayer(Function):
         img_pad = np.pad(x, [(0,0), (0,0), (pad, pdh), (pad, pdw)], 'constant')
         y, self.max_index = self.pooling(img_pad)
         if self.DO:
-            y = self.DO.forward(y, dropout=dropout)  # 形状は(B,C,Oh,Ow)
+            y = self.DO.forward(y, dropout=kwargs.pop('dropout', 0.0))  # 形状は(B,C,Oh,Ow)
         return y
 
     def __backward__(self, grad_y):
@@ -2211,7 +2212,7 @@ class UnPooling2dLayer(Function):
         self.pooling = Pooling2d(pool_h, pool_w, Ih, Iw, self.method)
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
             
-    def __forward__(self, x, *, train=False, dropout=0.0, max_index=None):
+    def __forward__(self, x, *, max_index=None, **kwargs):
         self.x = x
         if None in self.config:
             #print(self.__class__.__name__, 'input.shape', x.shape)
@@ -2224,7 +2225,7 @@ class UnPooling2dLayer(Function):
         # 画像調整 トリミング
         y = y[:, :, pad:pad+Oh, pad:pad+Ow]    # y.shape=(B,C,Oh,Ow) 
         if self.DO:
-            y = self.DO.forward(y, dropout=dropout)  # 形状は(B,C,Oh,Ow)
+            y = self.DO.forward(y, dropout=kwargs.pop('dropout', 0.0))  # 形状は(B,C,Oh,Ow)
         return y
 
     def __backward__(self, grad_y):
@@ -2294,11 +2295,11 @@ class GlobalAveragePooling(Function):
         print('Initialize', self.__class__.__name__)
         self.DO = Dropout() if kwargs.pop('dropout', False) else None
 
-    def __forward__(self, x, *, train=False, dropout=0.0):
+    def __forward__(self, x, **kwargs):
         self.x = x
         y = np.mean(x, axis=(2, 3))
         if self.DO:
-            y = self.DO.forward(y, dropout=dropout)       
+            y = self.DO.forward(y, dropout=kwargs.pop('dropout', 0.0))       
         return y
         
     def __backward__(self, grad_y):
@@ -3231,9 +3232,10 @@ class LatentLayer:
         r_kl_loss = kwargs.pop('r_kl_loss', 1.0)  # kl_lossの混ぜ具合
         self.sampling = LatentSampling(rate=rate, kld=r_kl_loss)
 
-    def forward(self, x, train=False, epsilon=None):
+    def forward(self, x, **kwargs):
         self.x = x
-        y = self.proj(x, train=train) # 2*n
+        epsilon = kwargs.pop('epsilon', None)
+        y = self.proj(x, **kwargs) # 2*n
         z = self.sampling(y, epsilon=epsilon)
         return z # (z, kll, mil)の場合もある
        
@@ -3260,7 +3262,7 @@ class WeightsAndBiasesForRNN:
 
         self.optimizer_w = cf.eval_in_module(optimize, Optimizers, **kwargs)
         self.optimizer_v = cf.eval_in_module(optimize, Optimizers, **kwargs)
-        self.optimizer_b = cf.eval_in_module(optimize, Optimizers, bias=True, **kwargs)
+        self.optimizer_b = cf.eval_in_module(optimize, Optimizers, is_bias=True, **kwargs)
 
         self.w, self.v, self.b = None, None, None 
         
@@ -3914,10 +3916,10 @@ class PositionalEmbedding:
         self.broadcast_to = None # forwardで形状が決まってから設定
         self.noise = noise
         
-    def forward(self, x):
-        """ 順伝播：positionはblock_sizeの範囲の0から始まる値でxと同形状 """
+    def forward(self, x, offset=0):
+        """ 順伝播：positionはblock_sizeの範囲のoffsetから始まる値でxと同形状 """
         token_vector = self.token_embedding(x)
-        position = np.arange(x.shape[-1]).reshape(1, -1) % self.block_size
+        position = (np.arange(x.shape[-1]).reshape(1, -1) + offset) % self.block_size
         position_vector = self.position_embedding(np.broadcast_to(position, x.shape))
         y = token_vector + position_vector
                                   # 出力をインプレース更新で作るとbacktrace失敗0250316AI
@@ -4589,7 +4591,7 @@ class AttentionCore(Function):
         self.mask = None # 無効トークンのマスク
         self.offset = None # Kの開始位置に対するQの開始位置
        
-    def __forward__(self, q, k, v, *, mask=None, dropout=0.0, offset=0):
+    def __forward__(self, q, k, v, *, mask=None, offset=0, **kwargs):
         self.q, self.k, self.v = q, k, v
         B, hq,Tq,Hq = q.shape
         Bk,hk,Tk,Hk = k.shape
@@ -4639,7 +4641,7 @@ class AttentionCore(Function):
 
         self.iter += 1 
 
-        a = self.DO.forward(a, dropout=dropout)
+        a = self.DO.forward(a, dropout=kwargs.get('dropout', 0.0))
 
         y = snp.matmul(a.reshape(B,hv,hq//hv,Tq,Tk) , v[:,:,None,:,:])
         y = y.reshape(B,hq,Tq,Hv)    # (B,hv,hq//hv,Tq,Hv) -> (B,hq,Tq,Hv)
@@ -4951,7 +4953,7 @@ class QueryChunkAttentionCore(AttentionCore):
         self.softmax = StatelessSoftmax(temperature=temperature)
         self.DO = StatelessDropout()
        
-    def __forward__(self, q, k, v, *, mask=None, dropout=0.0, offset=0):
+    def __forward__(self, q, k, v, *, mask=None, offset=0, **kwargs):
         self.q, self.k, self.v = q, k, v
         B, hq,Tq,Hq = q.shape
         Bk,hk,Tk,Hk = k.shape
@@ -4988,6 +4990,7 @@ class QueryChunkAttentionCore(AttentionCore):
                 f"Mask shape {mask.shape} must be ({B}, {Tk})"
                 + self.__class__.__name__)
 
+        dropout = kwargs.get('dropout', 0.0)
         dropout_mx = 1
         if dropout > 0:
             dropout_mx = np.random.rand(B,hq,Tq,Tk) > dropout
@@ -5146,10 +5149,10 @@ class SimpleAttentionLayer(Function):
         self.unit = AttentionCore()
         print('Initialize', self.__class__.__name__)
         
-    def __forward__(self, x, q, *, dropout=0.0):
+    def __forward__(self, x, q, **kwargs):
         q = q[:, None, :, :] # (B,Tq,C) -> (B,1,Tq,C)
         x = x[:, None, :, :] # (B,Tk,C) -> (B,1,Tk,C)
-        y = self.unit.forward(q, x, x, dropout=dropout) # keyとvalueは同じものを与える
+        y = self.unit.forward(q, x, x, **kwargs) # keyとvalueは同じものを与える
         return y[:, 0, :, :] # (B,1,Tq,C) -> (B,Tq,C)
 
     def __backward__(self, grad_y):       # grad_yは下流から受け取る勾配
@@ -5157,6 +5160,46 @@ class SimpleAttentionLayer(Function):
         grad_q, grad_k, grad_v = self.unit.backward(grad_y)
         grad_x = grad_k + grad_v          # keyとvalueに同じものを与えたことに対応
         return grad_x[:, 0, :, :], grad_q[:, 0, :, :] # ヘッド軸を除去
+
+
+class KVCache:
+    """K, Vを時系列方向に蓄積する配列管理機構。
+
+    K: (B, hk, T, Hk), V: (B, hv, T, Hv)
+    K, Vのバッチサイズと系列長は一致し、系列長は正とする。
+    蓄積中は系列長以外の形状、dtype、バックエンドを変えない。
+    appendは蓄積済みの有効範囲をviewとして返す。
+    """
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.K = None      # key  のバッファ
+        self.V = None      # valueのバッファ
+        self.length = 0    # バッファの有効長
+        self.capacity = 0  # バッファの大きさ
+
+    def append(self, k, v):
+        B, hk, T, Hk = k.shape
+        B, hv, T, Hv = v.shape
+        length = self.length
+        capacity = self.capacity
+
+        if length + T > capacity: # 容量を超えたら2倍の大きさに
+            capacity = max(length + T, 2 * capacity)
+            K = np.empty((B, hk, capacity, Hk), dtype=k.dtype)
+            V = np.empty((B, hv, capacity, Hv), dtype=v.dtype)
+            if length > 0:
+                K[:, :, :length, :] = self.K[:, :, :length, :]
+                V[:, :, :length, :] = self.V[:, :, :length, :]
+            self.K, self.V = K, V
+
+        self.K[:, :, length:length+T, :] = k # 新たなkを入れる
+        self.V[:, :, length:length+T, :] = v # 新たなvを入れる
+        self.length = length + T
+        self.capacity = capacity
+
+        return self.K[:, :, :self.length, :], self.V[:, :, :self.length, :]
 
 
 class SelfAttention(Function):
@@ -5185,36 +5228,30 @@ class SelfAttention(Function):
         chunk_size = kwargs.pop('chunk_size', None)
         qk_norm = kwargs.pop('qk_norm', False)
         qk_norm_eps = kwargs.pop('qk_norm_eps', 1e-6)
-        bias_i, bias_o = kwargs.pop('bias', (False, True))
+        bias_i, bias_o = kwargs.pop('io_bias', (False, True))
 
-        # linear_iとlinear_oのconfigはfix_configurationで設定
-        self.linear_i = LinearLayer(matmul=True, bias=bias_i,
-                                    #scale=True,
-                                    optimize=optimize,
-                                    #spctrnorm=1,
-                                    **kwargs)
-
-        causality = kwargs.pop('causality', False)
-
-        rope = kwargs.get('rope', False)
-        rope_base = kwargs.get('rope_base', 10000.0)
-        rope_mode = kwargs.get('rope_mode', 'interleaved')
+        rope = kwargs.pop('rope', False)
+        rope_base = kwargs.pop('rope_base', 10000.0)
+        rope_mode = kwargs.pop('rope_mode', 'interleaved')
         self.rope = RoPE(base=rope_base, mode=rope_mode) if rope else None
 
-        core_options = kwargs.copy()
-        for name in ('rope', 'rope_base', 'rope_mode'):
-            core_options.pop(name, None)
+        kv_cache = kwargs.pop('kv_cache', False)
+        self.kv_cache = KVCache() if kv_cache else None
+
+        # linear_iとlinear_oのconfigはfix_configurationで設定
+        kwargs['bias'] = bias_i
+        self.linear_i = LinearLayer(matmul=True,
+                                    optimize=optimize, **kwargs)
+
         if chunk_size is None:
-            self.attention = AttentionCore(causality=causality, **core_options)
+            self.attention = AttentionCore(**kwargs)
         else:
             self.attention = QueryChunkAttentionCore(
-                causality=causality, chunk_size=chunk_size, **core_options)
+                chunk_size=chunk_size, **kwargs)
 
-        self.linear_o = LinearLayer(matmul=True, bias=bias_o,
-                                    #scale=True,
-                                    optimize=optimize,
-                                    #spctrnorm=1,
-                                    **kwargs)
+        kwargs['bias'] = bias_o
+        self.linear_o = LinearLayer(matmul=True,
+                                    optimize=optimize, **kwargs)
 
         # Optional independent Q/K RMSNorm; one gamma vector per projection.
         self.q_norm = (RMSNormalization(axis=-1, scale_and_bias='scale',
@@ -5252,7 +5289,12 @@ class SelfAttention(Function):
         print(self.__class__.__name__, 'fix_configuration', shape, self.config,
               'qkv =', tuple(h * head_dim for h in n_head))
 
-    def __forward__(self, x, *, mask=None, dropout=0.0):
+    def reset_cache(self):
+        # モデルの生成処理で、新しい系列の開始時やキャッシュ解放時に呼ぶ。
+        self.kv_cache.reset()
+
+    def __forward__(self, x, **kwargs):
+        use_cache = kwargs.pop('use_cache', False)
         if None in (*self.config, *self.linear_i.config, *self.linear_o.config):
             self.fix_configuration(x.shape)
         emb_dim, head_dim, n_head = self.config
@@ -5273,19 +5315,30 @@ class SelfAttention(Function):
         q = q.transpose(0,2,1,3)
         k = k.transpose(0,2,1,3)
         v = v.transpose(0,2,1,3)
+
+        # KVCache使用時は推論専用。maskは蓄積後のK全体に対応する。
+        self.use_cache = use_cache
+        offset = self.kv_cache.length if use_cache else 0
+
         if self.rope is not None:
             #q, k = self.rope(q, k)
-            q[...], k[...] = self.rope(q, k) # インプレース更新
+            q[...], k[...] = self.rope(q, k, offset=offset) # インプレース更新
 
-        y = self.attention.forward(q, k, v, mask=mask, dropout=dropout)
+        if use_cache:
+            k, v = self.kv_cache.append(k, v)
+
+        kwargs['offset'] = offset
+        y = self.attention.forward(q, k, v, **kwargs)
         # ヘッド統合: (B,hq,T,H) -> (B,T,hq*H)
         y = y.transpose(0,2,1,3).reshape(B,T,hq*head_dim)
         y = self.linear_o.forward(y)
-        y = self.DO.forward(y, dropout=dropout)
+        y = self.DO.forward(y, dropout=kwargs.get('dropout', 0.0))
         self.y = y
         return y
 
     def __backward__(self, gy, flush=True):
+        if self.use_cache:
+            raise RuntimeError("KVCache does not support backward")
         _, head_dim, n_head = self.config
         hq, hk, hv = n_head
         gx = self.DO.backward(gy)
@@ -5373,7 +5426,7 @@ class MultiHeadSelfAttention2(Function):
         self.linear_o.config = emb_dim, emb_dim
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
 
-    def __forward__(self, x, *, dropout=0.0):
+    def __forward__(self, x, **kwargs):
         if None in (*self.config,
                     *self.linear_q.config,
                     *self.linear_k.config,
@@ -5391,12 +5444,12 @@ class MultiHeadSelfAttention2(Function):
         value = np.split(value, n_head, axis=-1)
         # 各ヘッド独立: (B,T,H) -> (B,1,T,H) -> (B,T,H)
         y = [a.forward(q[:,None,:,:], k[:,None,:,:], v[:,None,:,:],
-                       dropout=dropout)[:,0,:,:]
+                       **kwargs)[:,0,:,:]
              for a, q, k, v in zip(self.attention, query, key, value)]
         # 各ヘッド出力を併合: (B,T,H) * n_head -> (B,T,C)
         y = np.concatenate(y, axis=-1)
         y = self.linear_o.forward(y)
-        y = self.DO.forward(y, dropout=dropout)
+        y = self.DO.forward(y, dropout=kwargs.get('dropout', 0.0))
         self.y = y
         return y
         
@@ -5450,11 +5503,11 @@ class SpatialSelfAttention(Function):
         self.attention = SelfAttention(n_head=n_head, **kwargs)
         self.scale = scale
 
-    def __forward__(self, x):
+    def __forward__(self, x, **kwargs):
         B, C, H, W = x.shape
         y = snp.reshape(x, (B, C, H*W))
         y = snp.transpose(y, (0, 2, 1))
-        y = self.attention(y)
+        y = self.attention(y, **kwargs)
         y = snp.transpose(y, (0, 2, 1))
         y = snp.reshape(y, (B, C, H, W))
         return x + self.scale * y
@@ -5490,7 +5543,7 @@ class ParametersForContextualSelfAttention:
         self.q_shape = kwargs.pop('q_shape', (1,1,-1))
         self.w = None; self.b = None; self.q = None
         self.optimizer_w = cf.eval_in_module(optimize, Optimizers, **kwargs)
-        self.optimizer_b = cf.eval_in_module(optimize, Optimizers, bias=True, **kwargs)
+        self.optimizer_b = cf.eval_in_module(optimize, Optimizers, is_bias=True, **kwargs)
         self.optimizer_q = cf.eval_in_module(optimize, Optimizers, **kwargs)
         self.debug_mode = kwargs.pop('debug_mode', False)
        
@@ -5591,7 +5644,7 @@ class ContextualSelfAttention(Function):
         m, n = self.config
         return m, n
 
-    def __forward__(self, x, dropout=0.0):
+    def __forward__(self, x, **kwargs):
         self.x = x
         if None in self.config or self.q is None:
             #print(self.__class__.__name__, '.input.shape', x.shape)
@@ -5608,7 +5661,7 @@ class ContextualSelfAttention(Function):
         q = q.reshape(B,1,hq,n//hq).transpose(0,2,1,3)
         k = k.reshape(B,T,hk,k.shape[-1]//hk).transpose(0,2,1,3)
         v = v.reshape(B,T,hv,v.shape[-1]//hv).transpose(0,2,1,3)
-        y = self.attention.forward(q, k, v, dropout=dropout)
+        y = self.attention.forward(q, k, v, **kwargs)
         # ヘッド統合とQuery系列軸の除去: (B,hq,1,Hv) -> (B,n)
         y = y.transpose(0,2,1,3).reshape(B, n)
         return y
@@ -5902,7 +5955,7 @@ class Dropout(Function):
         self.dropout_ratio = None       # 直前のforwardで実際に使ったdropout率
         self.inplace = inplace          # inplace演算とするかどうか
         
-    def __forward__(self, x, *, dropout=0.0): # x→y,ドロップアウト率(非学習時は0)
+    def __forward__(self, x, *, dropout=0.0, **kwargs): # x→y,ドロップアウト率(非学習時は0)
         if self.preset is not None and dropout==0.0:
             dropout = self.preset
         y = x if self.inplace else x.copy() # inplaceではyはxと同一
@@ -5938,7 +5991,7 @@ class Dropout2(Function):
         self.dropout_ratio = None       # 最後に学習時に使ったdropout率
         self.inplace = inplace          # inplace演算とするかどうか
         
-    def __forward__(self, x, *, dropout=0.0): # x→y,ドロップアウト率(非学習時は0)
+    def __forward__(self, x, *, dropout=0.0, **kwargs): # x→y,ドロップアウト率(非学習時は0)
         if self.preset is not None and dropout==0.0:
             dropout = self.preset
         y = x if self.inplace else x.copy() # inplaceではyはxと同一
@@ -5962,7 +6015,7 @@ class StatelessDropout:
     def __init__(self, inplace=False):
         self.inplace = inplace          # inplace演算とするかどうか
         
-    def forward(self, x, dropout_mx=1, dropout=0): # x→y,ドロップアウト率(非学習時は0)
+    def forward(self, x, dropout_mx=1, dropout=0, **kwargs): # x→y,ドロップアウト率(非学習時は0)
         y = x if self.inplace else x.copy() 
         if dropout > 0.0:
             scale = 1 / (1 - dropout + 1e-7)
@@ -6073,8 +6126,8 @@ class Normalization(Function):
         if ppl: # 非訓練時に移動平均を使用(バッチノーマライゼーション)
             self.mu_ppl = None
             self.sigma_ppl = None
-            self.OFm = cf.eval_in_module('SGD', Optimizers) # 最適化関数は固定 
-            self.OFs = cf.eval_in_module('SGD', Optimizers) # 最適化関数は固定
+            self.OFm = cf.eval_in_module('SGD', Optimizers, is_bias=True) # 最適化関数は固定 
+            self.OFs = cf.eval_in_module('SGD', Optimizers, is_bias=True) # 最適化関数は固定
         if mask_enable and inplace:
             msg = self.__class__.__name__ \
                   + ':Both mask_enable and inplace will cause wrong result.'
@@ -6197,8 +6250,8 @@ class ScaleAndBias(Function):
         self.remain_axis = None
         self.exclude = exclude   # 処理がaxisの指定に沿うのか否か
         optimize = kwargs.pop('optimize',     'AdaGrad') # 勾配降下法
-        self.OFg = cf.eval_in_module(optimize, Optimizers) # 最適化関数
-        self.OFb = cf.eval_in_module(optimize, Optimizers) # 最適化関数
+        self.OFg = cf.eval_in_module(optimize, Optimizers, is_bias=True) # 最適化関数
+        self.OFb = cf.eval_in_module(optimize, Optimizers, is_bias=True) # 最適化関数
         self.gamma = None
         self.beta  = None
 
@@ -6239,7 +6292,7 @@ class ScalarScale(Function):
     def __init__(self, **kwargs):
         super().__init__()
         optimize = kwargs.pop('optimize',     'SGD')       # 勾配降下法
-        self.OFg = cf.eval_in_module(optimize, Optimizers) # 最適化関数
+        self.OFg = cf.eval_in_module(optimize, Optimizers, is_bias=True) # 最適化関数
         self.gamma = None
 
     def init_parameters(self):
@@ -6293,15 +6346,15 @@ class GeneralNormalizationBase(Function):
         if ppl: # 非訓練時に移動平均を使用(バッチノーマライゼーション)
             self.mu_ppl = None
             self.sigma_ppl = None
-            self.OFm = cf.eval_in_module('SGD', Optimizers) # 最適化関数は固定 
-            self.OFs = cf.eval_in_module('SGD', Optimizers) # 最適化関数は固定
+            self.OFm = cf.eval_in_module('SGD', Optimizers, is_bias=True) # 最適化関数は固定 
+            self.OFs = cf.eval_in_module('SGD', Optimizers, is_bias=True) # 最適化関数は固定
         if self.sb:
             self.remain_axis = None
             self.exclude = exclude   # 処理がaxisの指定に沿うのか否か
             optimize = kwargs.pop('optimize',     'AdaGrad') # 勾配降下法
-            self.OFg = cf.eval_in_module(optimize, Optimizers) # 最適化関数
+            self.OFg = cf.eval_in_module(optimize, Optimizers, is_bias=True) # 最適化関数
             if self.use_beta:
-                self.OFb = cf.eval_in_module(optimize, Optimizers) # 最適化関数
+                self.OFb = cf.eval_in_module(optimize, Optimizers, is_bias=True) # 最適化関数
             self.gamma = None
             self.beta  = None
             self.ggamma = None
@@ -6542,14 +6595,14 @@ class RootMeanSquareNormalization(Function):
         self.n_accum = 0
         if ppl: # 非訓練時に移動平均を使用(バッチノーマライゼーション)
             self.sigma_ppl = None
-            self.OFs = cf.eval_in_module('SGD', Optimizers) # 最適化関数は固定
+            self.OFs = cf.eval_in_module('SGD', Optimizers, is_bias=True) # 最適化関数は固定
         if self.sb:
             self.remain_axis = None
             self.exclude = exclude   # 処理がaxisの指定に沿うのか否か
             optimize = kwargs.pop('optimize',     'AdaGrad') # 勾配降下法
-            self.OFg = cf.eval_in_module(optimize, Optimizers) # 最適化関数
+            self.OFg = cf.eval_in_module(optimize, Optimizers, is_bias=True) # 最適化関数
             if self.use_beta:
-                self.OFb = cf.eval_in_module(optimize, Optimizers) # 最適化関数
+                self.OFb = cf.eval_in_module(optimize, Optimizers, is_bias=True) # 最適化関数
             self.gamma = None
             self.beta  = None
             self.ggamma = None
@@ -6779,10 +6832,10 @@ class batch_normalization2(Function):
     def __init__(self, *n):
         super().__init__()
         print('Initialize', self.__class__.__name__)   
-        self.OFg = cf.eval_in_module('AdaGrad', Optimizers) # 最適化関数
-        self.OFb = cf.eval_in_module('AdaGrad', Optimizers) # 最適化関数
-        self.OFm = cf.eval_in_module('SGD',     Optimizers) # 最適化関数 
-        self.OFv = cf.eval_in_module('SGD',     Optimizers) # 最適化関数
+        self.OFg = cf.eval_in_module('AdaGrad', Optimizers, is_bias=True) # 最適化関数
+        self.OFb = cf.eval_in_module('AdaGrad', Optimizers, is_bias=True) # 最適化関数
+        self.OFm = cf.eval_in_module('SGD',     Optimizers, is_bias=True) # 最適化関数 
+        self.OFv = cf.eval_in_module('SGD',     Optimizers, is_bias=True) # 最適化関数
         self.gamma   = None
         self.beta    = None
         self.mu_ppl  = None

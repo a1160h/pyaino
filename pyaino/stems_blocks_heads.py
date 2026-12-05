@@ -1,5 +1,5 @@
 # stems_blocks_heads
-# 20261126 A.Inoue
+# 20261205 A.Inoue
 
 from pyaino.Config import *
 from pyaino import nucleus
@@ -62,12 +62,13 @@ class FeedForward(nucleus.Function):
         self.linear_o.config = intermediate, emb_dim
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
 
-    def __forward__(self, x, *, dropout=0.0):
+    def __forward__(self, x, **kwargs):
+        dropout = kwargs.pop('dropout', 0.0)
         if None in self.config:
             self.fix_configuration(x.shape)
-        y = self.linear_i.forward(x)
+        y = self.linear_i.forward(x, **kwargs)
         y = self.act.forward(y)
-        y = self.linear_o.forward(y)
+        y = self.linear_o.forward(y, **kwargs)
         y = self.DO.forward(y, dropout=dropout)
         return y
         
@@ -93,10 +94,11 @@ class SwiGLU(nucleus.Function):
         super().__init__()
         self.config = emb_dim, intermediate, expansion
         kwargs.setdefault('optimize', 'AdamT')
+        kwargs.setdefault('bias',       False)
         print('Initialize', self.__class__.__name__, self.config, kwargs)
-        self.linear_g = nn.LinearLayer(matmul=True, bias=False, **kwargs)
-        self.linear_i = nn.LinearLayer(matmul=True, bias=False, **kwargs)
-        self.linear_o = nn.LinearLayer(matmul=True, bias=False, **kwargs)
+        self.linear_g = nn.LinearLayer(matmul=True, **kwargs)
+        self.linear_i = nn.LinearLayer(matmul=True, **kwargs)
+        self.linear_o = nn.LinearLayer(matmul=True, **kwargs)
         if emb_dim is not None and intermediate is not None:
             self.linear_g.config = emb_dim, intermediate
             self.linear_i.config = emb_dim, intermediate
@@ -119,14 +121,15 @@ class SwiGLU(nucleus.Function):
         self.linear_o.config = intermediate, emb_dim
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
 
-    def __forward__(self, x, *, dropout=0.0, **kwargs):
+    def __forward__(self, x, **kwargs):
+        dropout = kwargs.pop('dropout', 0.0)
         if None in self.config or None in self.linear_g.config:
             self.fix_configuration(x.shape)
-        gate = self.act.forward(self.linear_g.forward(x))
-        up = self.linear_i.forward(x)
+        gate = self.act.forward(self.linear_g.forward(x, **kwargs))
+        up = self.linear_i.forward(x, **kwargs)
         self.gate = gate
         self.up = up
-        y = self.linear_o.forward(gate * up)
+        y = self.linear_o.forward(gate * up, **kwargs)
         y = self.DO.forward(y, dropout=dropout)
         return y
 
@@ -183,7 +186,8 @@ class CausalConvFeedForward2(nucleus.Function):
         print(self.__class__.__name__,
             'fix_configuration', shape, self.config, 'kernel_size', self.kernel_size)
 
-    def __forward__(self, x, *, dropout=0.0):
+    def __forward__(self, x, **kwargs):
+        dropout = kwargs.pop('dropout', 0.0)
         if None in self.config or self.config[0] != x.shape[-1]:
             self.fix_configuration(x.shape)
             
@@ -191,14 +195,14 @@ class CausalConvFeedForward2(nucleus.Function):
         pad = self.kernel_size - 1      # causal padding
         if pad > 0:
             y = np.pad(y, ((0, 0), (0, 0), (pad, 0)))
-        y = self.conv0.forward(y)        # (B,H,T+pad) -> (B,H,T)
+        y = self.conv0.forward(y, **kwargs)        # (B,H,T+pad) -> (B,H,T)
         y = self.act0.forward(y)
         if pad > 0:
             y = np.pad(y, ((0, 0), (0, 0), (pad, 0)))
-        y = self.conv1.forward(y)        # (B,H,T+pad) -> (B,H,T)
+        y = self.conv1.forward(y, **kwargs)        # (B,H,T+pad) -> (B,H,T)
         y = self.act1.forward(y)
         y = y.transpose(0, 2, 1)        # (B,H,T) -> (B,T,H)
-        y = self.linear_o.forward(y)    # (B,T,H) -> (B,T,H)
+        y = self.linear_o.forward(y, **kwargs)    # (B,T,H) -> (B,T,H)
         y = self.DO.forward(y, dropout=dropout)
         return y
 
@@ -260,7 +264,8 @@ class CausalConvFeedForward(nucleus.Function):
         print(self.__class__.__name__,
             'fix_configuration', shape, self.config, 'kernel_size', self.kernel_size)
 
-    def __forward__(self, x, *, dropout=0.0):
+    def __forward__(self, x, **kwargs):
+        dropout = kwargs.pop('dropout', 0.0)
         if None in self.config:
             self.fix_configuration(x.shape)
             
@@ -268,11 +273,11 @@ class CausalConvFeedForward(nucleus.Function):
         pad = self.kernel_size - 1      # causal padding
         if pad > 0:
             y = np.pad(y, ((0, 0), (0, 0), (pad, 0)))
-        y = self.conv.forward(y)        # (B,H,T+pad) -> (B,H,T)
+        y = self.conv.forward(y, **kwargs)        # (B,H,T+pad) -> (B,H,T)
         y = self.act.forward(y)
         y = y.transpose(0, 2, 1)        # (B,H,T) -> (B,T,H)
 
-        y = self.linear_o.forward(y)    # (B,T,H) -> (B,T,H)
+        y = self.linear_o.forward(y, **kwargs)    # (B,T,H) -> (B,T,H)
         y = self.DO.forward(y, dropout=dropout)
         return y
 
@@ -377,61 +382,52 @@ class TransformerBlock(nucleus.Function):
 
     def __init__(self, emb_dim=64, n_head=4, causality=None, proj=False, ffwd='ffn',
                  intermediate=None, expansion=4, rms=False, activate='Mish',
-                 chunk_size=None, head_dim=None, **kwargs):
+                 head_dim=None, **kwargs):
         super().__init__()
-
-        # Separate options that belong to Attention and Normalization.
-        attn_only = {'bias', 'qk_norm', 'qk_norm_eps', 'rope', 'rope_mode', 'rope_base'}
-        norm_only = {'scale_and_bias', 'eps'}
-        attn_kwargs = {k: v for k, v in kwargs.items() if k not in norm_only}
-        ffwd_kwargs = {k: v for k, v in kwargs.items()
-                       if k not in attn_only and k not in norm_only}
-        norm_kwargs = {k: v for k, v in kwargs.items() if k not in attn_only}
 
         # SelfAttention resolves head_dim when None, including the GQA case.
         self.sa = nn.MultiHeadSelfAttention(
-            emb_dim, head_dim, n_head, causality=causality, chunk_size=chunk_size,
-            **attn_kwargs)
+            emb_dim, head_dim, n_head, causality=causality, **kwargs)
 
         if ffwd == 'ffn':
             self.ffwd = FeedForward(
-                emb_dim, intermediate, expansion, activate=activate, **ffwd_kwargs)
+                emb_dim, intermediate, expansion, activate=activate, **kwargs)
         elif ffwd == 'swiglu':
             # Preserve legacy activate='Mish' semantics. For Qwen3 use activate=None.
             self.ffwd = SwiGLU(
-                emb_dim, intermediate, expansion, activate=activate, **ffwd_kwargs)
+                emb_dim, intermediate, expansion, activate=activate, **kwargs)
         elif ffwd == 'ccff':
             self.ffwd = CausalConvFeedForward(
-                emb_dim, intermediate, expansion, activate=activate, **ffwd_kwargs)
+                emb_dim, intermediate, expansion, activate=activate, **kwargs)
         else:
             raise NotImplementedError(
                 'Unsupported feed-forward type.', self.__class__.__name__, 'ffwd:', ffwd)
 
         Norm = nn.RMSNormalization if rms else nn.LayerNormalization
-        self.ln1 = Norm(**norm_kwargs)
-        self.ln2 = Norm(**norm_kwargs)
+        self.ln1 = Norm(**kwargs)
+        self.ln2 = Norm(**kwargs)
 
         # Optional vector injection; preserve existing behavior and defaults.
         if proj:
-            self.proj = nn.LinearLayer(emb_dim, **ffwd_kwargs)
+            self.proj = nn.LinearLayer(emb_dim, **kwargs)
         else:
             self.proj = None
         self.proj_used = False
             
-    def __forward__(self, x, v=None, mask=None, dropout=0.0):
+    def __forward__(self, x, v=None, **kwargs):
         self.proj_used = False
 
-        z = self.ln1.forward(x)
-        z = self.sa.forward(z, mask=mask, dropout=dropout)
+        z = self.ln1.forward(x, train=kwargs.get('train', False))
+        z = self.sa.forward(z, **kwargs)
 
         z += x # res接続
         if (self.proj is not None) and (v is not None): # timeやlabelのmlpからの注入口
-            u = self.proj(v)                            # projで形状を合わせて
+            u = self.proj(v, train=kwargs.get('train', False))                            # projで形状を合わせて
             z += u[:,None,:]                            # 加算注入
             self.proj_used = True 
 
-        y = self.ln2.forward(z)
-        y = self.ffwd.forward(y, dropout=dropout)
+        y = self.ln2.forward(z, train=kwargs.get('train', False))
+        y = self.ffwd.forward(y, **kwargs)
         y += z # res接続
         self.y = y
         return y
@@ -527,26 +523,27 @@ class ConvBlock(nucleus.Function):
         else:
             self.attn = None
     
-    def __forward__(self, x, v=None, train=True):
+    def __forward__(self, x, v=None, **kwargs):
+        kwargs.setdefault('train', True)
         in_ch = x.shape[1]
         self.proj_used = False
         self.shortcut_used=False 
-        y = self.convs[0](x, train=train)
+        y = self.convs[0](x, **kwargs)
         if (self.proj is not None) and (v is not None): # timeやlabelのmlpからの注入口
-            z = self.proj(v, train=train)               # projで形状を合わせて
+            z = self.proj(v, **kwargs)               # projで形状を合わせて
             y = y + z[:,:,None,None]                    # 加算注入
             self.proj_used = True
         if self.attn is not None:
-            y = self.attn(y)                            # attentionを挿入
+            y = self.attn(y, **kwargs)                            # attentionを挿入
         if self.residual:
             if in_ch == self.out_ch:
-                y = self.convs[1](y, x, train=train)    # resはx直結
+                y = self.convs[1](y, x, **kwargs)    # resはx直結
             else:
-                r = self.shortcut(x)
-                y = self.convs[1](y, r, train=train)    # resはshortcut経由
+                r = self.shortcut(x, **kwargs)
+                y = self.convs[1](y, r, **kwargs)    # resはshortcut経由
                 self.shortcut_used = True               # update有無のフラグ
         else:
-            y = self.convs[1](y, train=train)
+            y = self.convs[1](y, **kwargs)
         return y
         
     def __backward__(self, gy, flush=True):
@@ -650,27 +647,28 @@ class ConvBlockBottleneck(ConvBlock):
         else:
             self.attn = None
 
-    def __forward__(self, x, v=None, train=True):
+    def __forward__(self, x, v=None, **kwargs):
+        kwargs.setdefault('train', True)
         in_ch = x.shape[1]
         self.proj_used = False
         self.shortcut_used=False 
-        y = self.convs[0](x, train=train)
-        y = self.convs[1](y, train=train)
+        y = self.convs[0](x, **kwargs)
+        y = self.convs[1](y, **kwargs)
         if (self.proj is not None) and (v is not None): # timeやlabelのmlpからの注入口
-            z = self.proj(v, train=train)               # projで形状を合わせて
+            z = self.proj(v, **kwargs)               # projで形状を合わせて
             y = y + z[:,:,None,None]                    # 加算注入
             self.proj_used = True  
         if self.attn is not None:
-            y = self.attn(y)                            # attentionを挿入
+            y = self.attn(y, **kwargs)                            # attentionを挿入
         if self.residual:
             if in_ch == self.out_ch:
-                y = self.convs[2](y, x, train=train)    # resはx直結
+                y = self.convs[2](y, x, **kwargs)    # resはx直結
             else:
-                r = self.shortcut(x)
-                y = self.convs[2](y, r, train=train)    # resはshortcut経由
+                r = self.shortcut(x, **kwargs)
+                y = self.convs[2](y, r, **kwargs)    # resはshortcut経由
                 self.shortcut_used = True               # update有無のフラグ
         else:
-            y = self.convs[2](y, train=train)
+            y = self.convs[2](y, **kwargs)
         return y
 
 
@@ -829,9 +827,10 @@ class ClassificationHead:
                     ]
         self.loss_function = lf.CrossEntropyError()
 
-    def forward(self, x, t=None, train=True, dropout=0.0):
-        y = self.net[0](x, train=train, dropout=dropout) 
-        y = self.net[1](y)  
+    def forward(self, x, t=None, **kwargs):
+        kwargs.setdefault('train', True)
+        y = self.net[0](x, **kwargs) 
+        y = self.net[1](y, train=kwargs.get('train', True))  
         if t is None:
             return y
         l = self.loss_function(y, t)            
@@ -863,12 +862,12 @@ class LmHead:
                 )
         self.unify = unify
 
-    def forward(self, x, targets=None):
-        x = self.ln_f(x)
+    def forward(self, x, targets=None, **kwargs):
+        x = self.ln_f(x, train=kwargs.get('train', False))
         if self.unify:
-            y = self.linear_layer(x, targets) # logits.shape=(B,T,vocab_size)
+            y = self.linear_layer(x, targets, **kwargs) # logits.shape=(B,T,vocab_size)
             return y # (max_index, max_logit) if targets is None else (max_index, loss) 
-        logits = self.linear_layer(x) # logits.shape=(B,T,vocab_size)
+        logits = self.linear_layer(x, **kwargs) # logits.shape=(B,T,vocab_size)
         if targets is None:
             return logits
         loss = self.loss_function(logits, targets)
@@ -894,6 +893,77 @@ class LmHead:
     def accommodate(self):
         self.linear_layer.accommodate()
 
+
+
+class LmHeadWithLoss:
+    """ 言語モデル用のHead（学習時のインターフェースを統一） """
+    def __init__(self, emb_dim, vocab_size, matmul=True, unify=False, rms=False,
+                       ignore=-1, **kwargs):
+        kwargs.setdefault('optimize', 'AdamT')
+        tile_size = kwargs.pop('tile_size', 1000 if vocab_size > 1000 else None)
+        if rms:
+            self.ln_f = nn.RMSNormalization(**kwargs)
+        else:
+            self.ln_f = nn.LayerNormalization(**kwargs)
+        if unify: # 損失関数までの一体処理
+            self.linear_layer = nn.LinearLayerCrossEntropy(
+                emb_dim, vocab_size, matmul=matmul, tile_size=tile_size,
+                **kwargs)
+        else:     # 機能別処理
+            self.linear_layer = nn.LinearLayer(
+                emb_dim, vocab_size, matmul=matmul, **kwargs)
+            self.loss_function = lf.CrossEntropyErrorForLogits(
+                ignore=ignore,
+                reduction='mean', # 1token 当たりの平均 negative log likelihood
+                )
+            self.softmax = A.Softmax()
+        self.unify = unify
+
+    def forward(self, x, targets=None, **kwargs):
+        if not self.unify and targets is None and kwargs.get('q') is not None:
+            raise NotImplementedError('Knowledge distillation requires unify=True.')
+        x = self.ln_f(x, train=kwargs.get('train', False))
+        if self.unify:
+            return self.linear_layer(x, targets, **kwargs)
+        logits = self.linear_layer(x, **kwargs)
+        if targets is None:
+            return logits
+        prediction = np.argmax(logits, axis=-1)
+        loss = self.loss_function(logits, targets)
+        return prediction, loss
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+    def backward(self, gy=None, flush=True):
+        if gy is not None:
+            raise ValueError('LmHeadWithLoss derives gradients from its loss.')
+        if self.unify:
+            gx = self.linear_layer.backward(flush=flush)
+        else:
+            gy = self.loss_function.backward()
+            gx = self.linear_layer.backward(gy, flush=flush)
+        gx = self.ln_f.backward(gx, flush=flush)
+        return gx
+
+    def update(self, **kwargs):
+        self.ln_f.update(**kwargs)
+        self.linear_layer.update(**kwargs)
+
+    def accommodate(self):
+        self.linear_layer.accommodate()
+
+    def select_next(self, y, stochastic=False, beta=2, skip_ids=None):
+        """ 生成時の従来のトークン選択。生成インターフェースの統合は別途。 """
+        if self.unify:
+            max_index, _ = y
+            return max_index[:, -1]
+        logits = y
+        probs = self.softmax(logits[:, -1, :]).reshape(-1)
+        if skip_ids is not None:
+            probs[skip_ids] = 0
+            probs /= probs.sum()
+        return cf.select_category(probs, stochastic, beta)
 
 
 class TransformerBlock_bkup: # 使わなくなった20260616AI

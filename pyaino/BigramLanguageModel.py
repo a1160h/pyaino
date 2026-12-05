@@ -1,12 +1,10 @@
 # BigramLanguageModel
-# 20261126 A.Inoue
+# 20261205 A.Inoue
 
 from pyaino.Config import *
 #set_np('numpy'); np=Config.np
 from pyaino import Neuron
 from pyaino import stems_blocks_heads as sbh
-from pyaino import Activators
-from pyaino import LossFunctions as lf
 from pyaino import common_function as cf
 import copy
 import matplotlib.pyplot as plt
@@ -14,69 +12,54 @@ import matplotlib.pyplot as plt
 
 class ModelBase:
     """ 共通ベース """
-    def __init__(self, vocab_size=10000, block_size=500, emb_dim=64, n_layer=4, n_head=4, unify=False,
-                 ffwd='ffn', intermediate=None, expansion=4,
-                 rms=False, ignore=-1,
-                 positional_embedding=True, rope=False,
-                 bias=(False, True), lm_head_bias=True, **kwargs):
+    def __init__(self, vocab_size=10000, block_size=500, emb_dim=64, n_layer=4, n_head=4,
+                 **kwargs):
 
         self.emb_dim = emb_dim
-        self.intermediate = intermediate
-        self.expansion = expansion
-        self.rms = rms
+        self.ffwd = kwargs.get('ffwd', 'ffn')
+        positional_embedding = kwargs.pop('positional_embedding', True)
+        self.sliding_window = kwargs.pop('sliding_window', True)
+        self.cache_available = bool(n_layer and kwargs.get('kv_cache', False)
+                                    and self.ffwd != 'ccff')
         kwargs.setdefault('optimize', 'AdamT')
         kwargs.setdefault('w_decay',    0.001)
         self.kwargs = kwargs
-        chunk_size = kwargs.pop('chunk_size', None) # Attention用
 
         # -- Embedding -------------------------------------------------
-        if positional_embedding:
-            self.embed = Neuron.PositionalEmbedding(
-                vocab_size, block_size, emb_dim, **kwargs)
+        if positional_embedding: # RoPEとは排他
+            self.embed = Neuron.PositionalEmbedding(vocab_size, block_size, emb_dim, **kwargs)
         else:
-            self.embed = Neuron.Embedding(
-                vocab_size, emb_dim, **kwargs)
+            self.embed = Neuron.Embedding(vocab_size, emb_dim, **kwargs)
         
         # -- Transformer blocks ----------------------------------------
         self.blocks = Neuron.Sequential(
             *[sbh.TransformerBlock(
-                emb_dim, n_head, 'tri', False, ffwd, intermediate, expansion,
-                rms, chunk_size=chunk_size, rope=rope, bias=bias, **kwargs)
+                emb_dim, n_head, causality='tri', **kwargs)
               for _ in range(n_layer)]
             )
 
         # -- Lm Head ---------------------------------------------------
-        matmul = True                   
-        tile_size = 1000 if vocab_size > 1000 else None 
-        self.lm_head = sbh.LmHead(
-            emb_dim, vocab_size, matmul, unify, rms, tile_size,
-            bias=lm_head_bias, **kwargs)
+        self.lm_head = sbh.LmHeadWithLoss(emb_dim, vocab_size, **kwargs)
 
-        if not unify: # 以下2項は明示的に見せる必要がある
-            self.softmax = Activators.Softmax()
-            self.loss_function = self.lm_head.loss_function
-        self.unify = unify
-        
         # -- others ---------------------------------------------------
         self.block_size = block_size
         self.vocab_size = vocab_size
-        self.memory = []
+        self.memory = None
 
     def generate(self, seed, max_tokens=1000,
                  stochastic=False, beta=2, skip_ids=None, end_ids=None,
-                 memory_size=1000, flush=True):
+                 memory_size=1000, flush=True, use_cache=None):
         """
         入力されたidx列の末尾のblock_size長を入力してその次idxを得、
         それを結合したidx列からまたその末尾を繰り返してそのまた次、
         というようにして、入力されたidx列に続くidx列を生成する
-
+        KVCache使用時は未計算のidxだけを入力する
+        sliding_window=Falseではblock_size到達で終了する
         """
         block_size = self.block_size
-        if not isinstance(self.memory, np.ndarray):
-            self.memory = np.array(self.memory, dtype='int32')
         if not isinstance(seed, np.ndarray):
             seed = np.array(seed)
-        if flush:
+        if flush or self.memory is None:
             self.memory = seed.copy()
         else:    
             self.memory = np.concatenate((self.memory, seed))
@@ -84,27 +67,40 @@ class ModelBase:
             self.memory = self.memory[-memory_size:]
         gen_data = seed.copy()
 
-        for i in range(max_tokens - len(seed)):
-            if self.unify:
-                max_index, _ = self.forward(self.memory[-block_size:].reshape(1,-1)) 
-                next_idx = max_index[:,-1] # 末尾を選ぶ
-            else:
-                logits = self.forward(self.memory[-block_size:].reshape(1,-1)) # バッチ軸追加して順伝播
-                # 次の単語の予測確率を得る
-                probs = self.softmax(logits[:, -1, :]) # (B, C)
-                # 上記確率にもとづいて次のidxをサンプリング
-                probs = probs.reshape(-1)
-                
-                # skip_idsの指すものを選択候補から除外
-                if skip_ids is not None: 
-                    probs[skip_ids] = 0
-                    probs /= probs.sum()
+        if use_cache is None:
+            use_cache = self.cache_available
+        if use_cache and not self.cache_available:
+            raise ValueError('KVCache requires cache-equipped Attention and no CCFF.')
+        cache_length = 0
+        if use_cache:
+            for bl in self.blocks.layers:
+                bl.sa.reset_cache()
 
-                next_idx = cf.select_category(probs, stochastic, beta)
+        for i in range(max_tokens - len(seed)):
+            if not self.sliding_window and len(self.memory) >= block_size:
+                break
+
+            if not use_cache or cache_length == 0 or cache_length >= block_size:
+                if use_cache and cache_length:
+                    for bl in self.blocks.layers:
+                        bl.sa.reset_cache()
+                cache_length = 0
+                idx = self.memory[-block_size:].reshape(1, -1)
+            else:
+                idx = self.memory[-1:].reshape(1, -1)
+
+            y = self.forward(idx, use_cache=use_cache, offset=cache_length)
+            if use_cache:
+                cache_length += idx.shape[-1]
+            next_idx = self.lm_head.select_next(y, stochastic, beta, skip_ids)
             gen_data    = np.concatenate((gen_data,    next_idx)) 
             self.memory = np.concatenate((self.memory, next_idx))
             if end_ids is not None and next_idx[0] in end_ids: # next_idxは1要素配列 end_idが出現したら打切り　
                 break
+
+        if use_cache:
+            for bl in self.blocks.layers:
+                bl.sa.reset_cache()
 
         return gen_data
 
@@ -119,11 +115,9 @@ class ModelBase:
 
         """
         block_size = self.block_size
-        if not isinstance(self.memory, np.ndarray):
-            self.memory = np.array(self.memory, dtype='int32')
         if not isinstance(seed, np.ndarray):
             seed = np.array(seed)
-        if flush:
+        if flush or self.memory is None:
             self.memory = seed.copy()
         else:    
             self.memory = np.concatenate((self.memory, seed))
@@ -134,17 +128,9 @@ class ModelBase:
         skip_count = 0 ### 
         
         for i in range(max_tokens - len(seed)):
-            if self.unify:
-                max_index, _ = self.forward(self.memory[-block_size:].reshape(1,-1)) 
-                next_idx = max_index[:,-1] # 末尾を選ぶ
-            else:
-                logits = self.forward(self.memory[-block_size:].reshape(1,-1)) # バッチ軸追加して順伝播
-                # 次の単語の予測確率を得る
-                probs = self.softmax(logits[:, -1, :]) # (B, C)
-                # 上記確率にもとづいて次のidxをサンプリング
-                probs = probs.reshape(-1)
-                next_idx = cf.select_category(probs, stochastic, beta)
-                
+            y = self.forward(self.memory[-block_size:].reshape(1, -1))
+            next_idx = self.lm_head.select_next(y, stochastic, beta)
+
             if skip_ids is not None and next_idx in skip_ids:
 
                 skip_count += 1 ###
@@ -201,10 +187,10 @@ class ModelBase:
 class BigramLanguageModel(ModelBase):
     """ GPT：基本の構成（Embedding → Blocks → lm_head） """
 
-    def forward(self, idx, targets=None, mask=None, dropout=0.0):
-        x = self.embed.forward(idx)
-        x = self.blocks.forward(x, mask=mask, dropout=dropout)
-        y = self.lm_head(x, targets) # logits.shape=(B,T,vocab_size)
+    def forward(self, idx, targets=None, **kwargs):
+        x = self.embed.forward(idx, offset=kwargs.get('offset', 0))
+        x = self.blocks.forward(x, **kwargs)
+        y = self.lm_head(x, targets, **kwargs) # 学習時は(prediction, loss)
         return y
 
     def backward(self, gy=None, flush=True):
@@ -224,24 +210,20 @@ class BigramLanguageModel2(ModelBase):
         super().__init__(*args, **kwargs)
 
         kwargs = self.kwargs        
-        expansion = self.expansion
         emb_dim = self.emb_dim
-        intermediate = self.intermediate
 
-        if self.rms:
-            self.ln_pf = Neuron.RMSNormalization(optimize=kwargs['optimize'])
-        else:    
-            self.ln_pf = Neuron.LayerNormalization(optimize=kwargs['optimize'])
+        Norm = Neuron.RMSNormalization if kwargs.get('rms', False) else Neuron.LayerNormalization
+        self.ln_pf = Norm(**kwargs)
 
-        self.pffwd = sbh.FeedForward(emb_dim, intermediate, expansion, **kwargs)
+        self.pffwd = sbh.FeedForward(emb_dim, **kwargs)
 
-    def forward(self, idx, targets=None, mask=None, dropout=0.0):
-        x = self.embed.forward(idx)
-        z = self.ln_pf.forward(x)
-        z = self.pffwd.forward(z)
+    def forward(self, idx, targets=None, **kwargs):
+        x = self.embed.forward(idx, offset=kwargs.get('offset', 0))
+        z = self.ln_pf.forward(x, train=kwargs.get('train', False))
+        z = self.pffwd.forward(z, **kwargs)
         x = z + x
-        x = self.blocks.forward(x, mask=mask, dropout=dropout)
-        y = self.lm_head(x, targets) # logits.shape=(B,T,vocab_size)
+        x = self.blocks.forward(x, **kwargs)
+        y = self.lm_head(x, targets, **kwargs) # 学習時は(prediction, loss)
         return y
     
     def backward(self, gy=None, flush=True):
@@ -266,16 +248,13 @@ class BigramLanguageModel2a(BigramLanguageModel2):
         ModelBase.__init__(self, *args, **kwargs)
 
         kwargs = self.kwargs
-        expansion = self.expansion
         emb_dim = self.emb_dim
-        intermediate = self.intermediate
         
-        if self.rms:
-            self.ln_pf = Neuron.RMSNormalization(optimize=kwargs['optimize'])
-        else:    
-            self.ln_pf = Neuron.LayerNormalization(optimize=kwargs['optimize'])
+        Norm = Neuron.RMSNormalization if kwargs.get('rms', False) else Neuron.LayerNormalization
+        self.ln_pf = Norm(**kwargs)
 
-        self.pffwd = sbh.CausalConvFeedForward(emb_dim, intermediate, expansion, **kwargs)
+        self.pffwd = sbh.CausalConvFeedForward(emb_dim, **kwargs)
+        self.cache_available = False # pffwdがCCFFのため
 
 class BigramLanguageModel3(BigramLanguageModel2):
     """ GPT3：Embedding と最初の Block の間に LayerNorm + 単層LinearLayer を挿入 """
@@ -286,10 +265,8 @@ class BigramLanguageModel3(BigramLanguageModel2):
         kwargs = self.kwargs        
         emb_dim = self.emb_dim
 
-        if self.rms:
-            self.ln_pf = Neuron.RMSNormalization(optimize=kwargs['optimize'])
-        else:    
-            self.ln_pf = Neuron.LayerNormalization(optimize=kwargs['optimize'])
+        Norm = Neuron.RMSNormalization if kwargs.get('rms', False) else Neuron.LayerNormalization
+        self.ln_pf = Norm(**kwargs)
         self.pffwd = Neuron.LinearLayer(emb_dim, emb_dim, matmul=True, **kwargs)
    
 class BigramLanguageModel4(BigramLanguageModel2):
@@ -315,12 +292,12 @@ class BigramLanguageModel5(ModelBase):
         
         self.pffwd = Neuron.LinearLayer(emb_dim, emb_dim, matmul=True, **kwargs)
 
-    def forward(self, idx, targets=None, mask=None, dropout=0.0):
-        x = self.embed.forward(idx)
-        z = self.pffwd.forward(x)
+    def forward(self, idx, targets=None, **kwargs):
+        x = self.embed.forward(idx, offset=kwargs.get('offset', 0))
+        z = self.pffwd.forward(x, **kwargs)
         x = z + x
-        x = self.blocks.forward(x, mask=mask, dropout=dropout)
-        y = self.lm_head(x, targets) # logits.shape=(B,T,vocab_size)
+        x = self.blocks.forward(x, **kwargs)
+        y = self.lm_head(x, targets, **kwargs) # 学習時は(prediction, loss)
         return y
     
     def backward(self, gy=None, flush=True):
@@ -350,7 +327,8 @@ class QwenModel(ModelBase):
             positional_embedding=False, rope=True,
             rope_mode='half', rope_base=1e6,
             qk_norm=True, qk_norm_eps=1e-6,
-            bias=(False, False), lm_head_bias=False, scale=False,
+            io_bias=(False, False), bias=False, scale=False,
+            kv_cache=True, sliding_window=False,
         )
 
         # 位置引数もmodel_settingsに組み込む
@@ -376,11 +354,11 @@ class QwenModel(ModelBase):
             raise RuntimeError('Tied gradient accumulation count mismatch')
         e.grad_w += h.grad_w.T
 
-    def forward(self, idx, targets=None, mask=None, dropout=0.0):
-        x = self.embed.forward(idx)
-        x = self.blocks.forward(x, mask=mask, dropout=dropout)
+    def forward(self, idx, targets=None, **kwargs):
+        x = self.embed.forward(idx, offset=kwargs.get('offset', 0))
+        x = self.blocks.forward(x, **kwargs)
         self.tie_weights()
-        y = self.lm_head(x, targets)
+        y = self.lm_head(x, targets, **kwargs)
         return y
 
     def backward(self, gy=None, flush=True):
@@ -463,15 +441,16 @@ if __name__=='__main__':
     t = np.array(correct_data)
 
     # -- 各層の初期化 --
-    model = BigramLanguageModel2a(vocab_size, block_size, emb_dim, n_layer, n_head,
-                                 #unify=True,
-                                 ffwd='ccff', 
+    model = BigramLanguageModel2(vocab_size, block_size, emb_dim, n_layer, n_head,
+                                 unify=True,
+                                 #ffwd='ccff', 
                                  rms=True,
                                  optimize='AdamT',
                                  regularizer='AttentionRegularizer()',
                                  positional_embedding=False,
                                  rope=True,
                                  w_decay=0.01,
+                                 kv_cache=True, 
                                  )
     cf.get_obj_info(model)
 
