@@ -1,5 +1,5 @@
 # stems_blocks_heads
-# 20261205 A.Inoue
+# 20261206 A.Inoue
 
 from pyaino.Config import *
 from pyaino import nucleus
@@ -414,6 +414,12 @@ class TransformerBlock(nucleus.Function):
             self.proj = None
         self.proj_used = False
             
+    def reset_cache(self):
+        self.sa.reset_cache()
+
+    def get_cache_length(self):
+        return self.sa.kv_cache.length
+
     def __forward__(self, x, v=None, **kwargs):
         self.proj_used = False
 
@@ -839,7 +845,7 @@ class ClassificationHead:
     def update(self, **kwargs):
         self.net[1].update(**kwargs)
 
-class LmHead:
+class LmHead_bkup:
     """ 言語モデル用のHead """
     # 隠れ状態を語彙サイズのベクトルに変換,unifyに従い最終LN～最終層～損失関数を構築
     def __init__(self, emb_dim, vocab_size, matmul=True, unify=True, rms=False, 
@@ -895,7 +901,7 @@ class LmHead:
 
 
 
-class LmHeadWithLoss:
+class LmHead:
     """ 言語モデル用のHead（学習時のインターフェースを統一） """
     def __init__(self, emb_dim, vocab_size, matmul=True, unify=False, rms=False,
                        ignore=-1, **kwargs):
@@ -928,20 +934,32 @@ class LmHeadWithLoss:
         logits = self.linear_layer(x, **kwargs)
         if targets is None:
             return logits
-        prediction = np.argmax(logits, axis=-1)
         loss = self.loss_function(logits, targets)
-        return prediction, loss
+        return logits, loss
 
+    def predict(self, x, stochastic=False, beta=2, skip_ids=None, **kwargs):
+        x = self.ln_f(x, train=False)
+        if self.unify:
+            max_index, _ = self.linear_layer(x, **kwargs)
+            return max_index
+        logits = self.linear_layer(x, **kwargs)
+        probs = self.softmax(logits).reshape(-1)
+        if skip_ids is not None:
+            probs[skip_ids] = 0
+            probs /= probs.sum()
+        return cf.select_category(probs, stochastic, beta)
+    
     def __call__(self, *args, **kwargs):
         return self.forward(*args, **kwargs)
 
     def backward(self, gy=None, flush=True):
-        if gy is not None:
-            raise ValueError('LmHeadWithLoss derives gradients from its loss.')
         if self.unify:
+            if gy is not None: # uniyの場合には勾配の入り口が無い
+                raise ValueError('LmHeadWithLoss derives gradients from its loss.')
             gx = self.linear_layer.backward(flush=flush)
         else:
-            gy = self.loss_function.backward()
+            if gy is None:
+                gy = self.loss_function.backward()
             gx = self.linear_layer.backward(gy, flush=flush)
         gx = self.ln_f.backward(gx, flush=flush)
         return gx

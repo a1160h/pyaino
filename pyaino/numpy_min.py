@@ -98,8 +98,8 @@ TRAINING_METHODS = {
 # Keeping it intact is safer than slicing it.
 FULL_COPY_MODULES = {'Config'}
 
-# safe_np contains backend-conditional definitions.  It is replaced by a tiny
-# NumPy-only compatibility layer that contains only the referenced names.
+# safe_np contains backend-conditional definitions.  Emit NumPy aliases for
+# backend wrappers, but retain the original backend-independent numerical code.
 SAFE_NP_MODULE = 'safe_np'
 
 # Pseudo symbols used in dependency keys (module, symbol).
@@ -432,8 +432,9 @@ def collect_symbols(target, source_dir, keep_methods, traced_defs=None):
         sel.modules.add(module)
 
         if module == SAFE_NP_MODULE:
-            # Emitted as a NumPy-only shim (see write_safe_np); its original
-            # definitions are backend-conditional and are not indexed.
+            # The NumPy-only shim preserves source numerical helpers and
+            # the dtype-dependent module attribute lookup.
+            require('Config', MODULE_ONLY, module + ':*')
             continue
         if module in FULL_COPY_MODULES:
             # Copied intact; only follow its pyaino dependencies.
@@ -748,25 +749,90 @@ def build_reduced_tree(module, info, sel, keep_methods):
     return tree
 
 
-def write_safe_np(dst, requested):
-    """Emit only the safe_np names required by this NumPy-only pack."""
-    names = sorted(n for n in requested if n not in {WHOLE_MODULE, MODULE_ONLY})
+def write_safe_np(dst, requested, info):
+    """Preserve safe_np implementations, selecting the NumPy backend only."""
+    import numpy as np
+
+    # Index backend-independent definitions and the NumPy branch.  Later
+    # top-level definitions override earlier backend-specific definitions.
+    definitions = {}
+    def index(nodes):
+        for node in nodes:
+            if isinstance(node, DEF_NODES):
+                definitions[node.name] = node
+            elif isinstance(node, ASSIGN_NODES):
+                for name in assigned_names(node):
+                    definitions[name] = node
+            elif isinstance(node, ast.If):
+                test = ast.unparse(node.test)
+                if test == "np.__name__ == 'cupy'":
+                    index(node.orelse)
+                elif test == "np.__name__ == 'numpy'":
+                    index(node.body)
+                elif test == "hasattr(_numpy, 'erf')":
+                    index(node.body if hasattr(np, 'erf') else node.orelse)
+    index(info.tree.body)
+
+    names = set(requested) - {WHOLE_MODULE, MODULE_ONLY}
+    if WHOLE_MODULE in requested:
+        names.update(n for n in definitions if not n.startswith('_'))
+    lookup = definitions.get('__getattr__')
+    if lookup is not None:
+        names.add('__getattr__')
+    elif 'inf' in names and 'inf' not in definitions:
+        raise ValueError('safe_np.inf: source __getattr__ not found')
+
     lines = [
         '# generated NumPy-only safe_np subset',
         'import numpy as np',
+        'import numpy as _numpy',
         'import math as _math',
+        'from functools import lru_cache',
+        'from pyaino.Config import Config',
         '',
     ]
-    for name in names:
-        if name == 'add_at':
-            lines.append('add_at = np.add.at')
-        elif name == 'erf':
-            lines += ['def erf(x):',
-                      '    return np.vectorize(_math.erf, otypes=[float])(x)']
-        else:
+    # Inference-only nucleus has no HDArray.  Preserve ndarray arguments
+    # and strip ndarray subclasses without copying, just as required here.
+    if '_to_numpy' in definitions:
+        lines += ['def _to_numpy(x):',
+                  '    return np.asarray(x) if isinstance(x, np.ndarray) else x', '']
+    emitted = set()
+    active = set()
+    def emit(name):
+        if name in emitted or name in active:
+            return
+        if name == '_to_numpy' and name in definitions:
+            emitted.add(name)
+            return
+        if name == 'inf' and lookup is not None and name not in definitions:
+            return
+        node = definitions.get(name)
+        if node is not None:
+            active.add(name)
+            for dep in sorted(names_loaded([node]) & definitions.keys()):
+                if dep != name:
+                    emit(dep)
+            active.remove(name)
+            lines.append(ast.unparse(node))
+        elif hasattr(np, name):
             lines.append(f'{name} = np.{name}')
-    if not names:
-        lines.append('pass')
+        else:
+            raise ValueError(f'safe_np.{name}: no NumPy-only implementation')
+        emitted.add(name)
+
+    for name in sorted(names):
+        emit(name)
+
+    if 'matmul' in emitted:
+        # NumPy/ ml_dtypes may return float32 for two bfloat16 operands.
+        # Keep the source operation and restore the low-precision result dtype.
+        lines += ['', '_source_matmul = matmul',
+                  'def matmul(x, w):',
+                  '    y = _source_matmul(x, w)',
+                  "    if (getattr(getattr(x, 'dtype', None), 'name', None) == 'bfloat16'",
+                  "            and getattr(getattr(w, 'dtype', None), 'name', None) == 'bfloat16'):",
+                  '        return y.astype(x.dtype, copy=False)',
+                  '    return y']
     dst.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
@@ -774,9 +840,26 @@ def write_module(module, info, dst, sel, keep_methods):
     """Write one module of the pack.  Returns (source_size, output_size)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if module == SAFE_NP_MODULE:
-        write_safe_np(dst, sel.required.get(module, set()))
+        write_safe_np(dst, sel.required.get(module, set()), info)
     elif module in FULL_COPY_MODULES:
         shutil.copy2(info.path, dst)
+        if module == 'Config':
+            # Optional dependency: ordinary NumPy inference does not need it.
+            source = dst.read_text(encoding='utf-8-sig')
+            registration = ("try:\n    import ml_dtypes as _ml_dtypes\n"
+                            "except ImportError:\n    pass\n")
+            tree = ast.parse(source)
+            # Keep module docstring and any future imports in their legal position.
+            offset = 0
+            for i, node in enumerate(tree.body):
+                if (i == 0 and is_docstring(node)) or (
+                        isinstance(node, ast.ImportFrom) and node.module == '__future__'):
+                    offset = node.end_lineno
+                else:
+                    break
+            lines = source.splitlines(keepends=True)
+            lines.insert(offset, registration)
+            dst.write_text(''.join(lines), encoding='utf-8')
     else:
         tree = build_reduced_tree(module, info, sel, keep_methods)
         dst.write_text(ast.unparse(tree) + '\n', encoding='utf-8')
@@ -1304,7 +1387,7 @@ def _manifest_lines(target, source_dir, package_dir, sel, sizes, traced_defs, ke
         lines.append('  explicitly kept: ' + ', '.join(sorted(keep_methods)))
     lines += [
         '  update() is retained only as a no-op structural marker for parameter loading.',
-        '  safe_np is replaced by a NumPy-only shim containing only referenced names.',
+        '  safe_np uses NumPy aliases and retains source numerical helpers / dynamic lookup.',
         '  nucleus.Function / CompositFunction replaced by inference-only dispatchers.',
     ]
     return lines

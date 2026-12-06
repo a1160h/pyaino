@@ -1,5 +1,5 @@
 # BigramLanguageModel
-# 20261205 A.Inoue
+# 20261206 A.Inoue
 
 from pyaino.Config import *
 #set_np('numpy'); np=Config.np
@@ -19,7 +19,7 @@ class ModelBase:
         self.ffwd = kwargs.get('ffwd', 'ffn')
         positional_embedding = kwargs.pop('positional_embedding', True)
         self.sliding_window = kwargs.pop('sliding_window', True)
-        self.cache_available = bool(n_layer and kwargs.get('kv_cache', False)
+        self.cache_available = bool(kwargs.get('kv_cache', False)
                                     and self.ffwd != 'ccff')
         kwargs.setdefault('optimize', 'AdamT')
         kwargs.setdefault('w_decay',    0.001)
@@ -39,7 +39,7 @@ class ModelBase:
             )
 
         # -- Lm Head ---------------------------------------------------
-        self.lm_head = sbh.LmHeadWithLoss(emb_dim, vocab_size, **kwargs)
+        self.lm_head = sbh.LmHead(emb_dim, vocab_size, **kwargs)
 
         # -- others ---------------------------------------------------
         self.block_size = block_size
@@ -67,40 +67,33 @@ class ModelBase:
             self.memory = self.memory[-memory_size:]
         gen_data = seed.copy()
 
-        if use_cache is None:
-            use_cache = self.cache_available
-        if use_cache and not self.cache_available:
-            raise ValueError('KVCache requires cache-equipped Attention and no CCFF.')
-        cache_length = 0
-        if use_cache:
-            for bl in self.blocks.layers:
-                bl.sa.reset_cache()
+        cache_active = use_cache and self.cache_available
+        if self.cache_available:
+            self.reset_cache()
 
         for i in range(max_tokens - len(seed)):
             if not self.sliding_window and len(self.memory) >= block_size:
                 break
 
-            if not use_cache or cache_length == 0 or cache_length >= block_size:
-                if use_cache and cache_length:
-                    for bl in self.blocks.layers:
-                        bl.sa.reset_cache()
-                cache_length = 0
-                idx = self.memory[-block_size:].reshape(1, -1)
-            else:
-                idx = self.memory[-1:].reshape(1, -1)
+            cache_length = self.get_cache_length() if cache_active else 0
+            if cache_length >= block_size:
+                self.reset_cache()
+                cache_length = self.get_cache_length()
 
-            y = self.forward(idx, use_cache=use_cache, offset=cache_length)
-            if use_cache:
-                cache_length += idx.shape[-1]
-            next_idx = self.lm_head.select_next(y, stochastic, beta, skip_ids)
+            if cache_length > 0:
+                idx = self.memory[-1:].reshape(1, -1)
+            else:
+                idx = self.memory[-block_size:].reshape(1, -1)
+
+            z = self.contextualize(idx, use_cache=cache_active, offset=cache_length)
+            next_idx = self.lm_head.predict(z[:, -1, :], stochastic, beta, skip_ids)
             gen_data    = np.concatenate((gen_data,    next_idx)) 
             self.memory = np.concatenate((self.memory, next_idx))
             if end_ids is not None and next_idx[0] in end_ids: # next_idxは1要素配列 end_idが出現したら打切り　
                 break
 
-        if use_cache:
-            for bl in self.blocks.layers:
-                bl.sa.reset_cache()
+        if self.cache_available:
+            self.reset_cache()
 
         return gen_data
 
@@ -128,8 +121,8 @@ class ModelBase:
         skip_count = 0 ### 
         
         for i in range(max_tokens - len(seed)):
-            y = self.forward(self.memory[-block_size:].reshape(1, -1))
-            next_idx = self.lm_head.select_next(y, stochastic, beta)
+            z = self.contextualize(self.memory[-block_size:].reshape(1, -1))
+            next_idx = self.lm_head.predict(z[:, -1, :], stochastic, beta)
 
             if skip_ids is not None and next_idx in skip_ids:
 
@@ -184,11 +177,25 @@ class ModelBase:
         self.embed.accommodate()
         self.lm_head.accommodate()
     
+    def reset_cache(self):
+        for bl in self.blocks.layers:
+            bl.reset_cache()
+
+    def get_cache_length(self):
+        if not self.blocks.layers:
+            return 0
+        return self.blocks.layers[0].get_cache_length()
+
 class BigramLanguageModel(ModelBase):
     """ GPT：基本の構成（Embedding → Blocks → lm_head） """
 
+    def contextualize(self, idx, **kwargs):
+        z = self.embed.forward(idx, offset=kwargs.get('offset', 0))
+        z = self.blocks.forward(z, **kwargs)
+        return z
+
     def forward(self, idx, targets=None, **kwargs):
-        x = self.embed.forward(idx, offset=kwargs.get('offset', 0))
+        x = self.embed.forward(idx)
         x = self.blocks.forward(x, **kwargs)
         y = self.lm_head(x, targets, **kwargs) # 学習時は(prediction, loss)
         return y
@@ -217,8 +224,16 @@ class BigramLanguageModel2(ModelBase):
 
         self.pffwd = sbh.FeedForward(emb_dim, **kwargs)
 
-    def forward(self, idx, targets=None, **kwargs):
+    def contextualize(self, idx, **kwargs):
         x = self.embed.forward(idx, offset=kwargs.get('offset', 0))
+        z = self.ln_pf.forward(x)
+        z = self.pffwd.forward(z, **kwargs)
+        x = z + x
+        z = self.blocks.forward(x, **kwargs)
+        return z
+
+    def forward(self, idx, targets=None, **kwargs):
+        x = self.embed.forward(idx)
         z = self.ln_pf.forward(x, train=kwargs.get('train', False))
         z = self.pffwd.forward(z, **kwargs)
         x = z + x
@@ -292,8 +307,15 @@ class BigramLanguageModel5(ModelBase):
         
         self.pffwd = Neuron.LinearLayer(emb_dim, emb_dim, matmul=True, **kwargs)
 
-    def forward(self, idx, targets=None, **kwargs):
+    def contextualize(self, idx, **kwargs):
         x = self.embed.forward(idx, offset=kwargs.get('offset', 0))
+        z = self.pffwd.forward(x, **kwargs)
+        x = z + x
+        z = self.blocks.forward(x, **kwargs)
+        return z
+
+    def forward(self, idx, targets=None, **kwargs):
+        x = self.embed.forward(idx)
         z = self.pffwd.forward(x, **kwargs)
         x = z + x
         x = self.blocks.forward(x, **kwargs)
@@ -354,8 +376,13 @@ class QwenModel(ModelBase):
             raise RuntimeError('Tied gradient accumulation count mismatch')
         e.grad_w += h.grad_w.T
 
+    def contextualize(self, idx, **kwargs):
+        z = self.embed.forward(idx, offset=kwargs.get('offset', 0))
+        z = self.blocks.forward(z, **kwargs)
+        return z
+
     def forward(self, idx, targets=None, **kwargs):
-        x = self.embed.forward(idx, offset=kwargs.get('offset', 0))
+        x = self.embed.forward(idx)
         x = self.blocks.forward(x, **kwargs)
         self.tie_weights()
         y = self.lm_head(x, targets, **kwargs)
