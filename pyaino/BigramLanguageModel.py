@@ -1,5 +1,5 @@
 # BigramLanguageModel
-# 20261206 A.Inoue
+# 20261207 A.Inoue
 
 from pyaino.Config import *
 #set_np('numpy'); np=Config.np
@@ -48,7 +48,8 @@ class ModelBase:
 
     def generate(self, seed, max_tokens=1000,
                  stochastic=False, beta=2, skip_ids=None, end_ids=None,
-                 memory_size=1000, flush=True, use_cache=None):
+                 memory_size=1000, flush=True, use_cache=None,
+                 top_k=None, top_p=None):
         """
         入力されたidx列の末尾のblock_size長を入力してその次idxを得、
         それを結合したidx列からまたその末尾を繰り返してそのまた次、
@@ -85,8 +86,10 @@ class ModelBase:
             else:
                 idx = self.memory[-block_size:].reshape(1, -1)
 
-            z = self.contextualize(idx, use_cache=cache_active, offset=cache_length)
-            next_idx = self.lm_head.predict(z[:, -1, :], stochastic, beta, skip_ids)
+            z = self.contextualize(idx, use_cache=cache_active,
+                                   offset=cache_length, use_regularizer=False)
+            next_idx = self.lm_head.predict(z[:, -1:, :], stochastic, beta, skip_ids,
+                                            top_k=top_k, top_p=top_p).reshape(-1)
             gen_data    = np.concatenate((gen_data,    next_idx)) 
             self.memory = np.concatenate((self.memory, next_idx))
             if end_ids is not None and next_idx[0] in end_ids: # next_idxは1要素配列 end_idが出現したら打切り　

@@ -1,5 +1,5 @@
 # stems_blocks_heads
-# 20261206 A.Inoue
+# 20261207 A.Inoue
 
 from pyaino.Config import *
 from pyaino import nucleus
@@ -937,7 +937,8 @@ class LmHead:
         loss = self.loss_function(logits, targets)
         return logits, loss
 
-    def predict(self, x, stochastic=False, beta=2, skip_ids=None, **kwargs):
+    def predict(self, x, stochastic=False, beta=2, skip_ids=None,
+                top_k=None, top_p=None, **kwargs):
         x = self.ln_f(x, train=False)
         if self.unify:
             max_index, _ = self.linear_layer(x, **kwargs)
@@ -947,7 +948,7 @@ class LmHead:
         if skip_ids is not None:
             probs[skip_ids] = 0
             probs /= probs.sum()
-        return cf.select_category(probs, stochastic, beta)
+        return cf.select_category(probs, stochastic, beta,  top_k=top_k, top_p=top_p)
     
     def __call__(self, *args, **kwargs):
         return self.forward(*args, **kwargs)

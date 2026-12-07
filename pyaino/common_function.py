@@ -1,5 +1,5 @@
 # common_function
-# 20261015 A.Inoue 
+# 20261207 A.Inoue 
 
 from pyaino.Config import *
 from pyaino import Neuron as neuron
@@ -2018,7 +2018,7 @@ def moving_average_multi_bkup(x, period=1, stride=1, dtype='f4'):
     x = np.array(x_stack, dtype=dtype).T # 縦に積んだものを元の列方向に
     return x
 
-def select_category(x, stocastic=False, beta=2):
+def select_category_bkup(x, stocastic=False, beta=2):
     """ ダミー変数をカテゴリ変数に変換 """
     x = np.array(x).reshape(-1)
     if stocastic: # 確率的に
@@ -2027,6 +2027,38 @@ def select_category(x, stocastic=False, beta=2):
         p = p / np.sum(p)
         y = np.random.choice(len(p), size=1, p=p)
     else:         # 確定的に
+        y = np.argmax(x, keepdims=True)
+    return y
+
+def select_category(x, stocastic=False, beta=2,
+                    top_k=None, top_p=None):
+    """ ダミー変数をカテゴリ変数に変換 """
+    x = np.array(x).reshape(-1)
+    if stocastic:
+        # Top-k
+        k = x.size if top_k is None else min(top_k, x.size)
+        if k < x.size:
+            ids = np.argpartition(x, -k)[-k:]
+        else:
+            ids = np.arange(x.size)
+
+        # beta乗・正規化
+        p = x[ids].astype('float64')
+        p = (p / p.max()) ** beta
+        p /= p.sum()
+
+        # Top-p
+        if top_p is not None and top_p < 1:
+            order = np.argsort(p)[::-1]
+            ids, p = ids[order], p[order]
+            n = int(np.searchsorted(
+                np.cumsum(p), top_p, side='left')) + 1
+            ids, p = ids[:n], p[:n]
+            p /= p.sum()
+
+        # 確率的選択
+        y = np.random.choice(ids, size=1, p=p)
+    else:
         y = np.argmax(x, keepdims=True)
     return y
 
