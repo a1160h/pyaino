@@ -398,6 +398,27 @@ def safe_np_section(source: str) -> tuple[str, set[str]]:
     return section, names
 
 
+# 上流勾配がスカラー1でも成立することを確認したクラスに限定する。
+# 未確認のクラス、教師値を受ける関数、複数出力の関数には適用しない。
+BACKWARD_DEFAULT_CLASSES = {
+    "Functions": {
+        "Branch", "Pow", "Square", "Sqrt", "Exp", "Log", "Sin", "Cos", "Erf",
+        "SumMeanVar", "Mean", "Var", "Std", "SquareSum", "SquareMean",
+        "RootSumSquare", "RootMeanSquare", "MaxMin", "Sigmoid", "Tanh", "Softmax",
+    },
+    "Activators": {
+        "Sigmoid", "Tanh", "ReLU", "LReLU", "LReLU_bkup", "ELU", "Swish",
+        "Softplus", "Mish", "GELU", "GELUap", "Softmax", "Softmax2",
+    },
+    "LossFunctions": {"MeanStdDeviation", "PairwiseGap", "PairwiseGap_bkup"},
+    "Regularizers": {
+        "EntropyUnit", "KLDivergenceUnit", "SymmetricKLDivergenceUnit", "JSDivergenceUnit",
+        "EntropyDivergence", "EntropyDivergence2", "MeanVarDeviation", "MeanStdDeviation",
+        "PairwiseGap", "AttentionRegularizer",
+    },
+}
+
+
 def structural_transform(source: str, module_name: str, stable_names: set[str] | None = None) -> tuple[str, list[str]]:
     stable_names = {"sigmoid", "softplus", "inf", "matmul", "erf"} if stable_names is None else stable_names
     original = source
@@ -414,6 +435,8 @@ def structural_transform(source: str, module_name: str, stable_names: set[str] |
 
     method_rename: dict[int, str] = {}
     method_add_kwargs: set[int] = set()
+    backward_defaults: dict[int, str] = {}
+    backward_scalar_fixes: dict[int, list[str]] = {}
     call_additions: dict[int, list[str]] = {}
     call_count = 0
 
@@ -439,6 +462,7 @@ def structural_transform(source: str, module_name: str, stable_names: set[str] |
     # line_direct_function[n] は、その行が「Functionだけを直接の親に持つclass」内かを示す。
     line_direct_function: dict[int, bool] = {}
     class_nodes = list(iter_class_defs(tree))
+    forwardable_classes = compute_forwardable_classes(info)
 
     for cls in class_nodes:
         name = cls.name
@@ -480,6 +504,28 @@ def structural_transform(source: str, module_name: str, stable_names: set[str] |
             ):
                 method_add_kwargs.add(meth.lineno)
 
+            # ASTで対象とシグネチャを限定し、既存のdefaultは保持する。
+            args = meth.args
+            positional = args.posonlyargs + args.args
+            if (meth_name == "__backward__"
+                    and name in BACKWARD_DEFAULT_CLASSES.get(module_name, set())
+                    and name in forwardable_classes
+                    and len(positional) == 2 and positional[0].arg == "self"
+                    and not args.defaults and args.vararg is None
+                    and positional[1].arg in {"gy", "gl", "ge"}):
+                grad = positional[1].arg
+                backward_defaults[meth.lineno] = grad
+                # Softmaxは既存のself.yを利用。新しい状態は保存しない。
+                if module_name == "Activators" and name in {"Softmax", "Softmax2"}:
+                    first = meth.body[0]
+                    if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                        first = meth.body[1]
+                    indent = " " * first.col_offset
+                    backward_scalar_fixes[first.lineno] = [
+                        indent + "if np.ndim(gy) == 0:",
+                        indent + "    gy = np.broadcast_to(np.asarray(gy, dtype=Config.dtype), self.y.shape)",
+                    ]
+
             new_name = None
             if meth_name == "__forward__":
                 new_name = "forward"
@@ -491,6 +537,26 @@ def structural_transform(source: str, module_name: str, stable_names: set[str] |
                 new_name = "backward" + meth_name[len("__backward__"):]
             if new_name:
                 method_rename[meth.lineno] = new_name
+
+    # 集約関数のreshapeだけは、既存のgy_shapeを使ってスカラー勾配を展開する。
+    if module_name == "Functions":
+        for cls in class_nodes:
+            if cls.name != "SumMeanVar":
+                continue
+            for meth in cls.body:
+                if not isinstance(meth, ast.FunctionDef) or meth.name != "__backward__":
+                    continue
+                for node in meth.body:
+                    if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                            and dotted_name(node.value.func) == "snp.reshape"
+                            and len(node.value.args) == 2
+                            and dotted_name(node.value.args[0]) == "gy"
+                            and dotted_name(node.value.args[1]) == "self.gy_shape"):
+                        indent = " " * node.col_offset
+                        backward_scalar_fixes[node.lineno] = [
+                            indent + "if np.ndim(gy) == 0:",
+                            indent + "    gy = np.broadcast_to(np.asarray(gy, dtype=Config.dtype), self.gy_shape)",
+                        ]
 
     lines = source.splitlines()
     out = []
@@ -525,6 +591,12 @@ def structural_transform(source: str, module_name: str, stable_names: set[str] |
             new_name = method_rename[i]
             line = re.sub(r"(\bdef\s+)[A-Za-z_]\w*(\s*\()", rf"\1{new_name}\2", line, count=1)
 
+        if i in backward_defaults:
+            grad = backward_defaults[i]
+            line, count = re.subn(r"(\bdef\s+backward\s*\(\s*self\s*,\s*" + re.escape(grad) + r")(?=\s*[,)])", r"\g<1>=1", line, count=1)
+            if count != 1:
+                raise RuntimeError(f"unsupported backward signature at line {i}")
+
         if i in method_add_kwargs:
             # 現行 Activators の __forward__ は1行シグネチャ。
             # 既存の引数はそのままに、末尾へ **kwargs だけを追加する。
@@ -558,9 +630,15 @@ def structural_transform(source: str, module_name: str, stable_names: set[str] |
         # safe_np.add_at は NumPy/CuPy の ufunc.at に対応する。
         line = line.replace("np.add_at(", "np.add.at(")
 
+        out.extend(backward_scalar_fixes.get(i, []))
         out.append(line)
         out.extend(call_additions.get(i, []))
         i += 1
+
+    if backward_defaults:
+        notes.append(f"Function backward default gradient added: {len(backward_defaults)}")
+    if backward_scalar_fixes:
+        notes.append(f"Scalar gradient compatibility added: {len(backward_scalar_fixes)}")
 
     if call_count:
         notes.append(f"Function __call__ compatibility added: {call_count}")
