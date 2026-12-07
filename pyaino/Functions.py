@@ -1,5 +1,5 @@
 # Functions 順伝播逆伝播双方に対応した関数
-# 20261203 A.Inoue
+# 20261207 A.Inoue
 
 from pyaino.Config import *
 from pyaino.nucleus import Function, HDArray
@@ -187,37 +187,9 @@ def cos(x):
 
 class Erf(Function):
     """ 誤差関数(ガウスの誤差関数) """
-    def __init__(self):
-        super().__init__()
-
-        if np.__name__ == 'cupy':
-            from cupyx.scipy.special import erf
-            self.erf = erf
-        else:
-            try:
-                from scipy.special import erf
-                self.erf = erf
-            except ImportError:
-                self.erf = self.AbramowitzStegun
-
-    @staticmethod
-    def AbramowitzStegun(x):
-        a1 = 0.254829592
-        a2 = -0.284496736
-        a3 = 1.421413741
-        a4 = -1.453152027
-        a5 = 1.061405429
-        p  = 0.3275911
-        sign = np.sign(x)
-        ax = np.abs(x)
-        t = 1.0 / (1.0 + p * ax)
-        poly = (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t
-        y = 1.0 - poly * np.exp(-ax * ax)
-        return sign * y
-
     def __forward__(self, x):
         self.x = x
-        return self.erf(x)
+        return snp.erf(x)
 
     def __backward__(self, gy):
         x = self.x

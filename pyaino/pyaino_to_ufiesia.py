@@ -393,13 +393,13 @@ def safe_np_section(source: str) -> tuple[str, set[str]]:
                         and isinstance(test.comparators[0], ast.Constant)
                         and isinstance(test.comparators[0].value, str)):
                     names.add(test.comparators[0].value)
-    if not {"sigmoid", "softplus", "inf"} <= names:
-        raise RuntimeError("safe_np: sigmoid / softplus / inf definitions are missing")
+    if not {"sigmoid", "softplus", "inf", "erf"} <= names:
+        raise RuntimeError("safe_np: sigmoid / softplus / inf / erf definitions are missing")
     return section, names
 
 
 def structural_transform(source: str, module_name: str, stable_names: set[str] | None = None) -> tuple[str, list[str]]:
-    stable_names = {"sigmoid", "softplus", "inf"} if stable_names is None else stable_names
+    stable_names = {"sigmoid", "softplus", "inf", "matmul", "erf"} if stable_names is None else stable_names
     original = source
     tree = ast.parse(original)
     uses_stable = any(isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
@@ -414,6 +414,8 @@ def structural_transform(source: str, module_name: str, stable_names: set[str] |
 
     method_rename: dict[int, str] = {}
     method_add_kwargs: set[int] = set()
+    call_additions: dict[int, list[str]] = {}
+    call_count = 0
 
     # Activators では、pyaino の ActivatorBase.forward(x, **kwargs) が担っていた
     # 「共通インターフェース由来の余分な kwargs を吸収する」規律を、
@@ -443,6 +445,23 @@ def structural_transform(source: str, module_name: str, stable_names: set[str] |
         bases = [dotted_name(b) or "" for b in cls.bases]
         meaningful = [b for b in bases if b not in FUNCTION_BASES]
         direct_only = bool(bases and not meaningful and any(b in FUNCTION_BASES for b in bases))
+
+        # Function の直接継承を外す際、失われる呼出しインターフェースを補う。
+        # 間接派生および既存の __call__ はそのまま維持する。
+        if (set(bases) & {"Function", "nucleus.Function"}
+                and cls.lineno not in ranges
+                and not any(isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and m.name == "__call__" for m in cls.body)):
+            first = cls.body[0]
+            if first.lineno == cls.lineno:
+                raise RuntimeError(f"inline Function class body is not supported: {name}")
+            indent = re.match(r"^\s*", original.splitlines()[first.lineno - 1]).group()
+            call_additions.setdefault(cls.end_lineno, [])[0:0] = [
+                "",
+                indent + "def __call__(self, *args, **kwargs):",
+                indent + "    return self.forward(*args, **kwargs)",
+            ]
+            call_count += 1
 
         for n in range(cls.lineno, cls.end_lineno + 1):
             line_direct_function[n] = direct_only
@@ -540,7 +559,11 @@ def structural_transform(source: str, module_name: str, stable_names: set[str] |
         line = line.replace("np.add_at(", "np.add.at(")
 
         out.append(line)
+        out.extend(call_additions.get(i, []))
         i += 1
+
+    if call_count:
+        notes.append(f"Function __call__ compatibility added: {call_count}")
 
     if method_add_kwargs:
         notes.append(
@@ -631,47 +654,6 @@ print("If you want to set seed for np.random, run set_seed(number)")
 """
 
 def transform_functions(text: str, notes: list[str]) -> str:
-    erf = '''class Erf:
-    """ 誤差関数(ガウスの誤差関数) """
-    def __init__(self):
-        if np.__name__ == 'cupy':
-            from cupyx.scipy.special import erf
-            self.erf = erf
-        else:
-            try:
-                from scipy.special import erf
-                self.erf = erf
-            except ImportError:
-                self.erf = self.AbramowitzStegun
-
-    @staticmethod
-    def AbramowitzStegun(x):
-        a1 = 0.254829592
-        a2 = -0.284496736
-        a3 = 1.421413741
-        a4 = -1.453152027
-        a5 = 1.061405429
-        p  = 0.3275911
-        sign = np.sign(x)
-        ax = np.abs(x)
-        t = 1.0 / (1.0 + p * ax)
-        poly = (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t
-        y = 1.0 - poly * np.exp(-ax * ax)
-        return sign * y
-
-    def forward(self, x):
-        self.x = x
-        return self.erf(x)
-
-    def backward(self, gy):
-        x = self.x
-        return gy * (2.0 / np.sqrt(np.pi)) * np.exp(-x * x)
-'''
-    new = replace_class_block(text, "Erf", erf)
-    if new != text:
-        text = new
-        notes.append("Erf backend selection normalized")
-
     # 既知のsource typo。変換規則とは別扱い。
     text = text.replace("return SquareRoot().forward(x)", "return Sqrt().forward(x)")
 
@@ -761,34 +743,9 @@ def transform_functions(text: str, notes: list[str]) -> str:
 
 
 def transform_activators(text: str, notes: list[str]) -> str:
-    # generic snp->np 後は np.erf になるため、backend helperへ戻す。
-    text = text.replace("np.erf(", "_erf(")
     text = text.replace("cf.convert_one_hot(", "_convert_one_hot(")
 
     helper = '''
-# backendに応じたerf。CuPyではcupyx、NumPyではSciPyまたは近似式を使う
-def _erf(x):
-    if np.__name__ == 'cupy':
-        from cupyx.scipy.special import erf
-        return erf(x)
-    try:
-        from scipy.special import erf
-        return erf(x)
-    except ImportError:
-        a1 = 0.254829592
-        a2 = -0.284496736
-        a3 = 1.421413741
-        a4 = -1.453152027
-        a5 = 1.061405429
-        p  = 0.3275911
-        sign = np.sign(x)
-        ax = np.abs(x)
-        t = 1.0 / (1.0 + p * ax)
-        poly = (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t
-        y = 1.0 - poly * np.exp(-ax * ax)
-        return sign * y
-
-
 def _convert_one_hot(t, size):
     t = np.asarray(t, dtype=int)
     y = np.zeros(t.shape + (size,), dtype=Config.dtype)
@@ -801,7 +758,7 @@ def _convert_one_hot(t, size):
         pos = text.find(marker)
         if pos >= 0:
             text = text[:pos] + helper + "\n" + text[pos:]
-            notes.append("backend erf / one-hot helper injected")
+            notes.append("one-hot helper injected")
     return text
 
 
@@ -876,7 +833,7 @@ def convert_text(source: str, module_name: str, stable_names: set[str] | None = 
 
 
 def audit_source(text: str, file_name: str, stable_names: set[str] | None = None) -> AuditResult:
-    stable_names = {"sigmoid", "softplus", "inf"} if stable_names is None else stable_names
+    stable_names = {"sigmoid", "softplus", "inf", "matmul", "erf"} if stable_names is None else stable_names
     result = AuditResult(file=file_name)
     try:
         tree = ast.parse(text)
@@ -898,7 +855,7 @@ def audit_source(text: str, file_name: str, stable_names: set[str] | None = None
                 result.issues.append(f"unresolved safe_np reference at line {node.lineno}")
         # 元からある np 呼出しと snp からの誤変換は、変換後の AST だけでは区別できない。
         # np に存在しない数値安定化関数だけをここで検出する。
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "np" and node.attr in {"sigmoid", "softplus"}:
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "np" and node.attr in {"sigmoid", "softplus", "erf"}:
             result.issues.append(f"numerical stability function incorrectly mapped to np at line {node.lineno}: {node.attr}")
         if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
                 and node.value.id == "Config" and node.attr == "inf"):

@@ -1,5 +1,5 @@
 # safe_np.py
-# 20261201 A.Inoue
+# 20261207 A.Inoue
 
 # ================================================================
 # safe_np 使用ガイドライン（最新版・NumPy 問題対応版）
@@ -109,7 +109,6 @@ except ImportError:
     _cupyx = None
 
 import numpy as _numpy
-import math as _math
 from functools import lru_cache
 
 
@@ -316,26 +315,6 @@ def _fallback_add_at(x, indices, values):
     return None  # x の破壊的更新
 
 
-def _numpy_erf(x):
-    """
-    NumPy 配列/スカラーに対して math.erf をベクトル化して適用する。
-    NumPy トップレベルに erf が無い環境でも動作するようにする。
-    """
-    vec_erf = _numpy.vectorize(_math.erf, otypes=[float])
-    return vec_erf(x)
-
-
-def _fallback_erf(x):
-    """
-    NumPy/CuPy 共通 fallback。
-    CuPy 配列なら一度 CPU に戻してから math.erf ベースで処理し、
-    最後に元の backend に戻す。
-    """
-    if _cupy is not None and isinstance(x, _cupy.ndarray):
-        return _cupy_asarray(_numpy_erf(_cupy_asnumpy(x)))
-    else:
-        return _numpy_erf(x)
-
 # ------------------------------------------------------------
 # NumPy の場合の純粋ndarrayへの戻し
 # ------------------------------------------------------------
@@ -422,14 +401,6 @@ if np.__name__ == "cupy":
         add_at = _cupy.add.at
     else:
         add_at = _fallback_add_at
-
-    if _cupyx is not None and hasattr(_cupyx, "scipy") and hasattr(_cupyx.scipy, "special"):
-        erf = _cupyx.scipy.special.erf
-    elif _cupy is not None and hasattr(_cupy, "erf"):
-        # 将来版 or 一部環境対策
-        erf = _cupy.erf
-    else:
-        erf = _fallback_erf
 
 else: # numpy環境
     # ---------- 形状操作 ----------
@@ -561,19 +532,47 @@ else: # numpy環境
     def add_at(x, *args, **kwargs):
         return _numpy.add.at(_to_numpy(x), *args, **kwargs)
 
-    # ---------- erf ----------
-    if hasattr(_numpy, "erf"):
-        erf = _numpy.erf
-    else:
-        erf = _numpy_erf
-
-
 #### 数値的に安定な演算 ################################################
 # safe_npは、NumPy/CuPy間の実装上の差異を吸収するとともに、
 # オーバーフローや桁落ちなどの数値演算上の問題を回避するための
 # 共通の数値演算を提供する。
 # ここでは数値演算のみを定義し、自動微分機構は持たせない。
 # 順伝播・逆伝播の定義はFunctionsやActivatorsなどで行う。
+
+def erf(x):
+    """誤差関数。backend の差異を吸収し、浮動小数点入力の dtype を維持する。"""
+    x = np.asarray(x)
+    dtype = x.dtype
+    lowp = dtype.name in ('float16', 'bfloat16')
+    v = x.astype('float32') if lowp else x
+    if np.__name__ == 'cupy':
+        from cupyx.scipy.special import erf as backend_erf
+        y = backend_erf(v)
+    else:
+        try:
+            from scipy.special import erf as backend_erf
+        except ImportError:
+            y = _erf_approx(v)
+        else:
+            y = backend_erf(v)
+    if dtype.kind == 'f' or lowp:
+        y = y.astype(dtype, copy=False)
+    return y
+
+
+def _erf_approx(x):
+    # Abramowitz–Stegun approximation (SciPy がない NumPy 環境)
+    a1 = 0.254829592
+    a2 = -0.284496736
+    a3 = 1.421413741
+    a4 = -1.453152027
+    a5 = 1.061405429
+    p  = 0.3275911
+    ax = np.abs(x)
+    t = 1.0 / (1.0 + p * ax)
+    poly = (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t
+    return np.sign(x) * (1.0 - poly * np.exp(-ax * ax))
+
 
 def sigmoid(x):
     # expの引数を常に0以下にすることでオーバーフローを防止
