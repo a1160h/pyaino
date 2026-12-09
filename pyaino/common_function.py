@@ -1,5 +1,5 @@
 # common_function
-# 20261207 A.Inoue 
+# 20261209 A.Inoue 
 
 from pyaino.Config import *
 from pyaino import Neuron as neuron
@@ -2033,7 +2033,7 @@ def select_category_bkup(x, stocastic=False, beta=2):
 def select_category(x, stocastic=False, beta=2,
                     top_k=None, top_p=None):
     """ ダミー変数をカテゴリ変数に変換 """
-    x = np.array(x).reshape(-1)
+    x = np.array(x, dtype='float32').reshape(-1)
     if stocastic:
         # Top-k
         k = x.size if top_k is None else min(top_k, x.size)
