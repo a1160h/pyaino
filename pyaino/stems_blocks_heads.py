@@ -1,5 +1,5 @@
 # stems_blocks_heads
-# 20261207 A.Inoue
+# 20261212 A.Inoue
 
 from pyaino.Config import *
 from pyaino import nucleus
@@ -8,6 +8,49 @@ from pyaino import Functions as F
 from pyaino import Activators as A
 from pyaino import LossFunctions as lf
 from pyaino import common_function as cf
+
+class Stem:
+    def __init__(self, stem_type, emb_dim, **kwargs):
+        Norm = nn.RMSNormalization if kwargs.get('rms', False) \
+                                   else nn.LayerNormalization
+
+        if stem_type == 'NormFFN':
+            self.norm = Norm(**kwargs)
+            self.transform = FeedForward(emb_dim, **kwargs)
+        elif stem_type == 'NormCCFF':
+            self.norm = Norm(**kwargs)
+            self.transform = CausalConvFeedForward(emb_dim, **kwargs)
+        elif stem_type == 'NormLinear':
+            self.norm = Norm(**kwargs)
+            self.transform = nn.LinearLayer(
+                emb_dim, emb_dim, matmul=True, **kwargs)
+        elif stem_type == 'SimpleNormLinear':
+            self.norm = nn.LayerNormalization(axis=-1, scale_and_bias=False)
+            self.transform = nn.LinearLayer(
+                emb_dim, emb_dim, matmul=True, **kwargs)
+        elif stem_type == 'Linear':
+            self.norm = None
+            self.transform = nn.LinearLayer(
+                emb_dim, emb_dim, matmul=True, **kwargs)
+        else:
+            raise ValueError(f'Unknown stem type: {stem_type}')
+
+    def forward(self, x, **kwargs):
+        if self.norm is not None:
+            x = self.norm.forward(x, train=kwargs.get('train', False))
+        return self.transform.forward(x, **kwargs)
+
+    def backward(self, gy, flush=True):
+        gx = self.transform.backward(gy, flush=flush)
+        if self.norm is not None:
+            gx = self.norm.backward(gx, flush=flush)
+        return gx
+
+    def update(self, **kwargs):
+        if self.norm is not None:
+            self.norm.update(**kwargs)
+        self.transform.update(**kwargs)
+        
 
 class FeedForward_bkup: 
     """ a simple linear layer followed bu a non-linearity """

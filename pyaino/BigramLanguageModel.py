@@ -1,9 +1,9 @@
 # BigramLanguageModel
-# 20261207 A.Inoue
+# 20261212 A.Inoue
 
 from pyaino.Config import *
 #set_np('numpy'); np=Config.np
-from pyaino import Neuron
+from pyaino import Neuron as nn
 from pyaino import stems_blocks_heads as sbh
 from pyaino import common_function as cf
 import copy
@@ -14,37 +14,96 @@ class ModelBase:
     """ 共通ベース """
     def __init__(self, vocab_size=10000, block_size=500, emb_dim=64, n_layer=4, n_head=4,
                  **kwargs):
-
         self.emb_dim = emb_dim
+        stem_type = kwargs.pop('stem',  None)
         self.ffwd = kwargs.get('ffwd', 'ffn')
+        self.tied = kwargs.pop('tie_weights', False)
         positional_embedding = kwargs.pop('positional_embedding', True)
-        self.sliding_window = kwargs.pop('sliding_window', True)
+        self.sliding_window  = kwargs.pop('sliding_window',       True)
         self.cache_available = bool(kwargs.get('kv_cache', False)
-                                    and self.ffwd != 'ccff')
+                                    and self.ffwd != 'ccff'
+                                    and stem_type != 'NormCCFF')
         kwargs.setdefault('optimize', 'AdamT')
         kwargs.setdefault('w_decay',    0.001)
         self.kwargs = kwargs
 
         # -- Embedding -------------------------------------------------
         if positional_embedding: # RoPEとは排他
-            self.embed = Neuron.PositionalEmbedding(vocab_size, block_size, emb_dim, **kwargs)
+            self.embed = nn.PositionalEmbedding(
+                          vocab_size, block_size, emb_dim, **kwargs)
         else:
-            self.embed = Neuron.Embedding(vocab_size, emb_dim, **kwargs)
-        
+            self.embed = nn.Embedding(vocab_size, emb_dim, **kwargs)
+
+        # -- Stem ------------------------------------------------------
+        self.stem = sbh.Stem(stem_type, emb_dim, **kwargs) if stem_type else None
+
         # -- Transformer blocks ----------------------------------------
-        self.blocks = Neuron.Sequential(
-            *[sbh.TransformerBlock(
-                emb_dim, n_head, causality='tri', **kwargs)
+        self.blocks = nn.Sequential(
+            *[sbh.TransformerBlock(emb_dim, n_head, causality='tri', **kwargs)
               for _ in range(n_layer)]
             )
 
         # -- Lm Head ---------------------------------------------------
-        self.lm_head = sbh.LmHead(emb_dim, vocab_size, **kwargs)
+        head_kwargs = dict(kwargs, bias=False, scale=False) if self.tied else kwargs
+        self.lm_head = sbh.LmHead(emb_dim, vocab_size, **head_kwargs)
 
         # -- others ---------------------------------------------------
         self.block_size = block_size
         self.vocab_size = vocab_size
         self.memory = None
+
+    @property
+    def token_embed(self): # 常にtoken_embeddingにアクセス
+        if isinstance(self.embed, nn.PositionalEmbedding):
+            return self.embed.token_embedding
+        return self.embed
+
+    def context_forward(self, idx, offset=0, **kwargs):
+        z = self.embed.forward(idx, offset=offset)
+        if self.stem is not None:
+            z = self.stem.forward(z, **kwargs) + z
+        z = self.blocks.forward(z, offset=offset, **kwargs)
+        return z
+
+    def context_backward(self, gz, flush=True):
+        gx = self.blocks.backward(gz, flush=flush)
+        if self.stem is not None:
+            gx = self.stem.backward(gx, flush=flush) + gx
+        self.embed.backward(gx, flush=flush)
+
+    def forward(self, idx, targets=None, **kwargs):
+        x = self.context_forward(idx, offset=0, **kwargs)
+        if self.tied:
+            self.tie_weights()
+        y = self.lm_head(x, targets, **kwargs) # 学習時は(prediction, loss)
+        return y
+
+    def backward(self, gy=None, flush=True):
+        gx = self.lm_head.backward(gy, flush=flush)
+        self.context_backward(gx, flush=flush)
+        
+    def tie_weights(self):
+        w = self.token_embed.parameters.w
+        head = self.lm_head.linear_layer
+        head.config = (w.shape[1], w.shape[0])
+        head.parameters.w = w.T
+
+    def merge_tied_gradient(self):
+        head = self.lm_head.linear_layer
+        self.token_embed.parameters.grad_w += head.parameters.grad_w.T
+    
+    def update(self, **kwargs):
+        if self.tied:
+            self.merge_tied_gradient()
+        self.embed.update(**kwargs)
+        if self.stem is not None:
+            self.stem.update(**kwargs)
+        self.blocks.update(**kwargs)
+        if self.tied:
+            self.lm_head.ln_f.update(**kwargs)
+            self.tie_weights()
+        else:
+            self.lm_head.update(**kwargs)
 
     def generate(self, seed, max_tokens=1000,
                  stochastic=False, beta=2, skip_ids=None, end_ids=None,
@@ -86,8 +145,10 @@ class ModelBase:
             else:
                 idx = self.memory[-block_size:].reshape(1, -1)
 
-            z = self.contextualize(idx, use_cache=cache_active,
+            z = self.context_forward(idx, use_cache=cache_active,
                                    offset=cache_length, use_regularizer=False)
+            if self.tied:
+                self.tie_weights()
             next_idx = self.lm_head.predict(z[:, -1:, :], stochastic, beta, skip_ids,
                                             top_k=top_k, top_p=top_p).reshape(-1)
             gen_data    = np.concatenate((gen_data,    next_idx)) 
@@ -124,7 +185,9 @@ class ModelBase:
         skip_count = 0 ### 
         
         for i in range(max_tokens - len(seed)):
-            z = self.contextualize(self.memory[-block_size:].reshape(1, -1))
+            z = self.context_forward(self.memory[-block_size:].reshape(1, -1))
+            if self.tied:
+                self.tie_weights()
             next_idx = self.lm_head.predict(z[:, -1, :], stochastic, beta)
 
             if skip_ids is not None and next_idx in skip_ids:
@@ -178,7 +241,11 @@ class ModelBase:
     def accommodate(self):
         """モデルのEmbeddingと出力層を現在の語彙数へ拡張する。"""
         self.embed.accommodate()
-        self.lm_head.accommodate()
+        if self.tied:
+            self.tie_weights()
+            self.vocab_size = self.lm_head.linear_layer.config[1]
+        else:
+            self.lm_head.accommodate()
     
     def reset_cache(self):
         for bl in self.blocks.layers:
@@ -191,158 +258,41 @@ class ModelBase:
 
 class BigramLanguageModel(ModelBase):
     """ GPT：基本の構成（Embedding → Blocks → lm_head） """
-
-    def contextualize(self, idx, **kwargs):
-        z = self.embed.forward(idx, offset=kwargs.get('offset', 0))
-        z = self.blocks.forward(z, **kwargs)
-        return z
-
-    def forward(self, idx, targets=None, **kwargs):
-        x = self.embed.forward(idx)
-        x = self.blocks.forward(x, **kwargs)
-        y = self.lm_head(x, targets, **kwargs) # 学習時は(prediction, loss)
-        return y
-
-    def backward(self, gy=None, flush=True):
-        gx = self.lm_head.backward(gy, flush=flush)
-        gx = self.blocks.backward(gx, flush=flush)
-        self.embed.backward(gx, flush=flush)
-
-    def update(self, **kwargs):
-        self.embed.update(**kwargs)
-        self.blocks.update(**kwargs)
-        self.lm_head.update(**kwargs)
+    pass
 
 class BigramLanguageModel2(ModelBase):
     """ GPT2：Embedding と最初の Block の間に LayerNorm + 2層FFN を挿入 """
     def __init__(self, *args, **kwargs):
-
+        kwargs.setdefault('stem', 'NormFFN')
         super().__init__(*args, **kwargs)
 
-        kwargs = self.kwargs        
-        emb_dim = self.emb_dim
-
-        Norm = Neuron.RMSNormalization if kwargs.get('rms', False) else Neuron.LayerNormalization
-        self.ln_pf = Norm(**kwargs)
-
-        self.pffwd = sbh.FeedForward(emb_dim, **kwargs)
-
-    def contextualize(self, idx, **kwargs):
-        x = self.embed.forward(idx, offset=kwargs.get('offset', 0))
-        z = self.ln_pf.forward(x)
-        z = self.pffwd.forward(z, **kwargs)
-        x = z + x
-        z = self.blocks.forward(x, **kwargs)
-        return z
-
-    def forward(self, idx, targets=None, **kwargs):
-        x = self.embed.forward(idx)
-        z = self.ln_pf.forward(x, train=kwargs.get('train', False))
-        z = self.pffwd.forward(z, **kwargs)
-        x = z + x
-        x = self.blocks.forward(x, **kwargs)
-        y = self.lm_head(x, targets, **kwargs) # 学習時は(prediction, loss)
-        return y
-    
-    def backward(self, gy=None, flush=True):
-        gz = self.lm_head.backward(gy, flush=flush)
-        gz = self.blocks.backward(gz, flush=flush)
-        gx = self.pffwd.backward(gz, flush=flush)
-        gx = self.ln_pf.backward(gx, flush=flush)
-        gx += gz
-        self.embed.backward(gx, flush=flush)
-
-    def update(self, **kwargs):
-        self.embed.update(**kwargs)
-        self.ln_pf.update(**kwargs)
-        self.pffwd.update(**kwargs)
-        self.blocks.update(**kwargs)
-        self.lm_head.update(**kwargs)
-
-class BigramLanguageModel2a(BigramLanguageModel2):
+class BigramLanguageModel2a(ModelBase):
     """ GPT2：Embedding と最初の Block の間に LayerNorm + 2層FFN を挿入 """
     def __init__(self, *args, **kwargs):
-
-        ModelBase.__init__(self, *args, **kwargs)
-
-        kwargs = self.kwargs
-        emb_dim = self.emb_dim
-        
-        Norm = Neuron.RMSNormalization if kwargs.get('rms', False) else Neuron.LayerNormalization
-        self.ln_pf = Norm(**kwargs)
-
-        self.pffwd = sbh.CausalConvFeedForward(emb_dim, **kwargs)
-        self.cache_available = False # pffwdがCCFFのため
+        kwargs.setdefault('stem', 'NormCCFF')
+        super().__init__(*args, **kwargs)
 
 class BigramLanguageModel3(BigramLanguageModel2):
     """ GPT3：Embedding と最初の Block の間に LayerNorm + 単層LinearLayer を挿入 """
     def __init__(self, *args, **kwargs):
-
-        ModelBase.__init__(self, *args, **kwargs)
-        
-        kwargs = self.kwargs        
-        emb_dim = self.emb_dim
-
-        Norm = Neuron.RMSNormalization if kwargs.get('rms', False) else Neuron.LayerNormalization
-        self.ln_pf = Norm(**kwargs)
-        self.pffwd = Neuron.LinearLayer(emb_dim, emb_dim, matmul=True, **kwargs)
+        kwargs.setdefault('stem', 'NormLinear')
+        super().__init__(*args, **kwargs)
    
 class BigramLanguageModel4(BigramLanguageModel2):
     """ GPT4：Embedding と最初の Block の間に 簡易LN + 単層LinearLayer を挿入 """
     def __init__(self, *args, **kwargs):
-
-        ModelBase.__init__(self, *args, **kwargs)
-
-        kwargs = self.kwargs        
-        emb_dim = self.emb_dim
-        
-        self.ln_pf = Neuron.LayerNormalization(axis=-1, scale_and_bias=False)
-        self.pffwd = Neuron.LinearLayer(emb_dim, emb_dim, matmul=True, **kwargs)
+        kwargs.setdefault('stem', 'SimpleNormLinear')
+        super().__init__(*args, **kwargs)
 
 class BigramLanguageModel5(ModelBase):
     """ GPT5：Embedding と最初の Block の間に単層LinearLayer を挿入 """
     def __init__(self, *args, **kwargs):
-
+        kwargs.setdefault('stem', 'Linear')
         super().__init__(*args, **kwargs)
 
-        kwargs = self.kwargs
-        emb_dim = self.emb_dim
-        
-        self.pffwd = Neuron.LinearLayer(emb_dim, emb_dim, matmul=True, **kwargs)
-
-    def contextualize(self, idx, **kwargs):
-        x = self.embed.forward(idx, offset=kwargs.get('offset', 0))
-        z = self.pffwd.forward(x, **kwargs)
-        x = z + x
-        z = self.blocks.forward(x, **kwargs)
-        return z
-
-    def forward(self, idx, targets=None, **kwargs):
-        x = self.embed.forward(idx)
-        z = self.pffwd.forward(x, **kwargs)
-        x = z + x
-        x = self.blocks.forward(x, **kwargs)
-        y = self.lm_head(x, targets, **kwargs) # 学習時は(prediction, loss)
-        return y
-    
-    def backward(self, gy=None, flush=True):
-        gz = self.lm_head.backward(gy, flush=flush)
-        gz = self.blocks.backward(gz, flush=flush)
-        gx = self.pffwd.backward(gz, flush=flush)
-        gx += gz
-        self.embed.backward(gx, flush=flush)
-
-    def update(self, **kwargs):
-        self.embed.update(**kwargs)
-        self.pffwd.update(**kwargs)
-        self.blocks.update(**kwargs)
-        self.lm_head.update(**kwargs)
-
-
 class QwenModel(ModelBase):
-    """Qwen3構成。共通のModelBaseを使い、重み共有だけをこのクラスで管理する。"""
+    """Qwen3構成。"""
     def __init__(self, *args, **kwargs):
-
         model_settings = dict(
             vocab_size=151936, block_size=40960, emb_dim=1024,
             n_layer=28, n_head=(16, 8), head_dim=128,
@@ -353,7 +303,7 @@ class QwenModel(ModelBase):
             rope_mode='half', rope_base=1e6,
             qk_norm=True, qk_norm_eps=1e-6,
             io_bias=(False, False), bias=False, scale=False,
-            kv_cache=True, sliding_window=False,
+            kv_cache=True, sliding_window=False, tie_weights=True,
         )
 
         # 位置引数もmodel_settingsに組み込む
@@ -364,49 +314,7 @@ class QwenModel(ModelBase):
         model_settings.update(kwargs)
 
         super().__init__(**model_settings)
-
         
-    def tie_weights(self):
-        w = self.embed.parameters()
-        head = self.lm_head.linear_layer
-        head.config = (w.shape[1], w.shape[0])
-        head.parameters.w = w.T
-
-    def merge_tied_gradient(self):
-        e = self.embed.parameters
-        h = self.lm_head.linear_layer.parameters
-        if e.n_accum < 1 or e.n_accum != h.n_accum:
-            raise RuntimeError('Tied gradient accumulation count mismatch')
-        e.grad_w += h.grad_w.T
-
-    def contextualize(self, idx, **kwargs):
-        z = self.embed.forward(idx, offset=kwargs.get('offset', 0))
-        z = self.blocks.forward(z, **kwargs)
-        return z
-
-    def forward(self, idx, targets=None, **kwargs):
-        x = self.embed.forward(idx)
-        x = self.blocks.forward(x, **kwargs)
-        self.tie_weights()
-        y = self.lm_head(x, targets, **kwargs)
-        return y
-
-    def backward(self, gy=None, flush=True):
-        gx = self.lm_head.backward(gy, flush=flush)
-        gx = self.blocks.backward(gx, flush=flush)
-        self.embed.backward(gx, flush=flush)
-
-    def update(self, **kwargs):
-        self.merge_tied_gradient()
-        self.embed.update(**kwargs)
-        self.blocks.update(**kwargs)
-        self.lm_head.ln_f.update(**kwargs)
-
-    def accommodate(self):
-        self.embed.accommodate()
-        self.tie_weights()
-        self.vocab_size = self.embed.parameters.w.shape[0]
-
 
 def graph_plus(error_record=None, entropy_record=None, kldjsd_record=None,
                entropy_offset=0, kldjsd_offset=0, ncols=4, ylim=None, kldjsd='kld'):
@@ -475,11 +383,12 @@ if __name__=='__main__':
                                  unify=True,
                                  #ffwd='ccff', 
                                  rms=True,
+                                 tie_weights=True,
                                  optimize='AdamT',
                                  regularizer='AttentionRegularizer()',
                                  positional_embedding=False,
                                  rope=True,
-                                 w_decay=0.01,
+                                 w_decay=0.001,
                                  kv_cache=True, 
                                  )
     cf.get_obj_info(model)
