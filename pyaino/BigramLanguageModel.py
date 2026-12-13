@@ -1,5 +1,5 @@
 # BigramLanguageModel
-# 20261212 A.Inoue
+# 20261213 A.Inoue
 
 from pyaino.Config import *
 #set_np('numpy'); np=Config.np
@@ -58,35 +58,33 @@ class ModelBase:
             return self.embed.token_embedding
         return self.embed
 
-    def context_forward(self, idx, offset=0, **kwargs):
+    def contextualize(self, idx, offset=0, **kwargs):
         z = self.embed.forward(idx, offset=offset)
         if self.stem is not None:
             z = self.stem.forward(z, **kwargs) + z
         z = self.blocks.forward(z, offset=offset, **kwargs)
         return z
 
-    def context_backward(self, gz, flush=True):
-        gx = self.blocks.backward(gz, flush=flush)
-        if self.stem is not None:
-            gx = self.stem.backward(gx, flush=flush) + gx
-        self.embed.backward(gx, flush=flush)
-
     def forward(self, idx, targets=None, **kwargs):
-        x = self.context_forward(idx, offset=0, **kwargs)
+        z = self.embed.forward(idx, offset=0)
+        if self.stem is not None:
+            z = self.stem.forward(z, **kwargs) + z
+        z = self.blocks.forward(z, offset=0, **kwargs)
         if self.tied:
             self.tie_weights()
-        y = self.lm_head(x, targets, **kwargs) # 学習時は(prediction, loss)
+        y = self.lm_head(z, targets, **kwargs) # 学習時は(prediction, loss)
         return y
 
     def backward(self, gy=None, flush=True):
         gx = self.lm_head.backward(gy, flush=flush)
-        self.context_backward(gx, flush=flush)
-        
+        gx = self.blocks.backward(gx, flush=flush)
+        if self.stem is not None:
+            gx = self.stem.backward(gx, flush=flush) + gx
+        self.embed.backward(gx, flush=flush)
+       
     def tie_weights(self):
         w = self.token_embed.parameters.w
-        head = self.lm_head.linear_layer
-        head.config = (w.shape[1], w.shape[0])
-        head.parameters.w = w.T
+        self.lm_head.linear_layer.parameters.w = w.T
 
     def merge_tied_gradient(self):
         head = self.lm_head.linear_layer
@@ -101,7 +99,7 @@ class ModelBase:
         self.blocks.update(**kwargs)
         if self.tied:
             self.lm_head.ln_f.update(**kwargs)
-            self.tie_weights()
+            #self.tie_weights()
         else:
             self.lm_head.update(**kwargs)
 
@@ -145,7 +143,7 @@ class ModelBase:
             else:
                 idx = self.memory[-block_size:].reshape(1, -1)
 
-            z = self.context_forward(idx, use_cache=cache_active,
+            z = self.contextualize(idx, use_cache=cache_active,
                                    offset=cache_length, use_regularizer=False)
             if self.tied:
                 self.tie_weights()
@@ -185,7 +183,7 @@ class ModelBase:
         skip_count = 0 ### 
         
         for i in range(max_tokens - len(seed)):
-            z = self.context_forward(self.memory[-block_size:].reshape(1, -1))
+            z = self.contextualize(self.memory[-block_size:].reshape(1, -1))
             if self.tied:
                 self.tie_weights()
             next_idx = self.lm_head.predict(z[:, -1, :], stochastic, beta)
