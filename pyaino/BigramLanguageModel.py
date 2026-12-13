@@ -240,11 +240,12 @@ class ModelBase:
         """モデルのEmbeddingと出力層を現在の語彙数へ拡張する。"""
         self.embed.accommodate()
         if self.tied:
+            self.lm_head.linear_layer.config = self.token_embed.config[::-1]
             self.tie_weights()
-            self.vocab_size = self.lm_head.linear_layer.config[1]
         else:
             self.lm_head.accommodate()
-    
+        self.vocab_size = self.token_embed.config[0]
+
     def reset_cache(self):
         for bl in self.blocks.layers:
             bl.reset_cache()
