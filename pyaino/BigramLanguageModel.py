@@ -58,13 +58,6 @@ class ModelBase:
             return self.embed.token_embedding
         return self.embed
 
-    def contextualize(self, idx, offset=0, **kwargs):
-        z = self.embed.forward(idx, offset=offset)
-        if self.stem is not None:
-            z = self.stem.forward(z, **kwargs) + z
-        z = self.blocks.forward(z, offset=offset, **kwargs)
-        return z
-
     def forward(self, idx, targets=None, **kwargs):
         z = self.embed.forward(idx, offset=0)
         if self.stem is not None:
@@ -99,9 +92,21 @@ class ModelBase:
         self.blocks.update(**kwargs)
         if self.tied:
             self.lm_head.ln_f.update(**kwargs)
-            #self.tie_weights()
         else:
             self.lm_head.update(**kwargs)
+
+    def predict(self, idx, stochastic=False, beta=2, skip_ids=None,
+                top_k=None, top_p=None, offset=0, **kwargs):
+        """ トークン列から次の1トークンを予測 """
+        z = self.embed.forward(idx, offset=offset)
+        if self.stem is not None:
+            z = self.stem.forward(z, **kwargs) + z
+        z = self.blocks.forward(z, offset=offset, use_regularizer=False, **kwargs)
+        if self.tied:
+            self.tie_weights()
+        next_idx = self.lm_head.predict(z[:, -1:, :],
+                       stochastic, beta, skip_ids, top_k=top_k, top_p=top_p)
+        return next_idx.reshape(-1)
 
     def generate(self, seed, max_tokens=1000,
                  stochastic=False, beta=2, skip_ids=None, end_ids=None,
@@ -143,12 +148,9 @@ class ModelBase:
             else:
                 idx = self.memory[-block_size:].reshape(1, -1)
 
-            z = self.contextualize(idx, use_cache=cache_active,
-                                   offset=cache_length, use_regularizer=False)
-            if self.tied:
-                self.tie_weights()
-            next_idx = self.lm_head.predict(z[:, -1:, :], stochastic, beta, skip_ids,
-                                            top_k=top_k, top_p=top_p).reshape(-1)
+            next_idx = self.predict(idx, stochastic, beta, skip_ids,
+                                    top_k=top_k, top_p=top_p,
+                                    use_cache=cache_active, offset=cache_length)
             gen_data    = np.concatenate((gen_data,    next_idx)) 
             self.memory = np.concatenate((self.memory, next_idx))
             if end_ids is not None and next_idx[0] in end_ids: # next_idxは1要素配列 end_idが出現したら打切り　
@@ -157,49 +159,6 @@ class ModelBase:
         if self.cache_available:
             self.reset_cache()
 
-        return gen_data
-
-
-    def generate_bkup(self, seed, max_tokens=1000,
-                 stochastic=False, beta=2, skip_ids=None, end_id=None,
-                 memory_size=1000, flush=True):
-        """
-        入力されたidx列の末尾のblock_size長を入力してその次idxを得、
-        それを結合したidx列からまたその末尾を繰り返してそのまた次、
-        というようにして、入力されたidx列に続くidx列を生成する
-
-        """
-        block_size = self.block_size
-        if not isinstance(seed, np.ndarray):
-            seed = np.array(seed)
-        if flush or self.memory is None:
-            self.memory = seed.copy()
-        else:    
-            self.memory = np.concatenate((self.memory, seed))
-        if len(self.memory) > memory_size:
-            self.memory = self.memory[-memory_size:]
-        gen_data = seed.copy()
-
-        skip_count = 0 ### 
-        
-        for i in range(max_tokens - len(seed)):
-            z = self.contextualize(self.memory[-block_size:].reshape(1, -1))
-            if self.tied:
-                self.tie_weights()
-            next_idx = self.lm_head.predict(z[:, -1, :], stochastic, beta)
-
-            if skip_ids is not None and next_idx in skip_ids:
-
-                skip_count += 1 ###
-                
-                continue
-            gen_data    = np.concatenate((gen_data,    next_idx)) 
-            self.memory = np.concatenate((self.memory, next_idx))
-            if end_id is not None and next_idx==end_id: # end_idが出現したら打切り　
-                break
-
-        print('generate loop =', i + 1, 'skip count =', skip_count) ###            
-            
         return gen_data
   
     def get_sa_records(self, flatten=True):
