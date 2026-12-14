@@ -1,5 +1,5 @@
 # BigramLanguageModel
-# 20261213 A.Inoue
+# 20261214 A.Inoue
 
 from pyaino.Config import *
 #set_np('numpy'); np=Config.np
@@ -20,9 +20,7 @@ class ModelBase:
         self.tied = kwargs.pop('tie_weights', False)
         positional_embedding = kwargs.pop('positional_embedding', True)
         self.sliding_window  = kwargs.pop('sliding_window',       True)
-        self.cache_available = bool(kwargs.get('kv_cache', False)
-                                    and self.ffwd != 'ccff'
-                                    and stem_type != 'NormCCFF')
+        self.cache_available = bool(kwargs.get('kv_cache', False))
         kwargs.setdefault('optimize', 'AdamT')
         kwargs.setdefault('w_decay',    0.001)
         self.kwargs = kwargs
@@ -95,6 +93,9 @@ class ModelBase:
         else:
             self.lm_head.update(**kwargs)
 
+    def reset_memory(self):
+        self.memory = None
+
     def predict(self, idx, stochastic=False, beta=2, skip_ids=None,
                 top_k=None, top_p=None, offset=0, **kwargs):
         """ トークン列から次の1トークンを予測 """
@@ -122,7 +123,9 @@ class ModelBase:
         block_size = self.block_size
         if not isinstance(seed, np.ndarray):
             seed = np.array(seed)
-        if flush or self.memory is None:
+        if flush:
+            self.reset_memory()
+        if self.memory is None:
             self.memory = seed.copy()
         else:    
             self.memory = np.concatenate((self.memory, seed))
@@ -206,6 +209,8 @@ class ModelBase:
         self.vocab_size = self.token_embed.config[0]
 
     def reset_cache(self):
+        if self.stem is not None:
+            self.stem.reset_cache()
         for bl in self.blocks.layers:
             bl.reset_cache()
 
