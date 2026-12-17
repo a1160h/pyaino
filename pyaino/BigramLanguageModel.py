@@ -1,5 +1,5 @@
 # BigramLanguageModel
-# 20261214 A.Inoue
+# 20261217 A.Inoue
 
 from pyaino.Config import *
 #set_np('numpy'); np=Config.np
@@ -8,7 +8,6 @@ from pyaino import stems_blocks_heads as sbh
 from pyaino import common_function as cf
 import copy
 import matplotlib.pyplot as plt
-
 
 class ModelBase:
     """ 共通ベース """
@@ -96,6 +95,27 @@ class ModelBase:
     def reset_memory(self):
         self.memory = None
 
+    def accommodate(self):
+        """モデルのEmbeddingと出力層を現在の語彙数へ拡張する。"""
+        self.embed.accommodate()
+        if self.tied:
+            self.lm_head.linear_layer.config = self.token_embed.config[::-1]
+            self.tie_weights()
+        else:
+            self.lm_head.accommodate()
+        self.vocab_size = self.token_embed.config[0]
+
+    def reset_cache(self):
+        if self.stem is not None:
+            self.stem.reset_cache()
+        for bl in self.blocks.layers:
+            bl.reset_cache()
+
+    def get_cache_length(self):
+        if not self.blocks.layers:
+            return 0
+        return self.blocks.layers[0].get_cache_length()
+
     def predict(self, idx, stochastic=False, beta=2, skip_ids=None,
                 top_k=None, top_p=None, offset=0, **kwargs):
         """ トークン列から次の1トークンを予測 """
@@ -114,10 +134,9 @@ class ModelBase:
                  memory_size=1000, flush=True, use_cache=None,
                  top_k=None, top_p=None):
         """
-        入力されたidx列の末尾のblock_size長を入力してその次idxを得、
-        それを結合したidx列からまたその末尾を繰り返してそのまた次、
-        というようにして、入力されたidx列に続くidx列を生成する
-        KVCache使用時は未計算のidxだけを入力する
+        生成開始時にmemoryを末尾memory_size個に絞り、その先を生成する。
+        初回とキャッシュ不使用時は全履歴、キャッシュ使用中は末尾の1個を入力する。
+        offsetは生成開始時のmemory先頭を0とする入力開始位置。
         sliding_window=Falseではblock_size到達で終了する
         """
         block_size = self.block_size
@@ -141,22 +160,22 @@ class ModelBase:
             if not self.sliding_window and len(self.memory) >= block_size:
                 break
 
-            cache_length = self.get_cache_length() if cache_active else 0
-            if cache_length >= block_size:
-                self.reset_cache()
-                cache_length = self.get_cache_length()
-
-            if cache_length > 0:
+            # offset は memory 先頭から見た今回の入力の開始位置。
+            # 現在は K も memory の先頭から始まるので、offset は Tk - Tq と一致する。
+            if cache_active and i > 0:
                 idx = self.memory[-1:].reshape(1, -1)
+                offset = len(self.memory) - 1
             else:
-                idx = self.memory[-block_size:].reshape(1, -1)
+                idx = self.memory.reshape(1, -1)
+                offset = 0
 
             next_idx = self.predict(idx, stochastic, beta, skip_ids,
                                     top_k=top_k, top_p=top_p,
-                                    use_cache=cache_active, offset=cache_length)
+                                    use_cache=cache_active, offset=offset)
             gen_data    = np.concatenate((gen_data,    next_idx)) 
             self.memory = np.concatenate((self.memory, next_idx))
-            if end_ids is not None and next_idx[0] in end_ids: # next_idxは1要素配列 end_idが出現したら打切り　
+            # next_idxは1要素配列 end_idが出現したら打切り
+            if end_ids is not None and next_idx[0] in end_ids:
                 break
 
         if self.cache_available:
@@ -197,27 +216,6 @@ class ModelBase:
                 sa_records.append(np.array(records))
 
         return sa_records
-
-    def accommodate(self):
-        """モデルのEmbeddingと出力層を現在の語彙数へ拡張する。"""
-        self.embed.accommodate()
-        if self.tied:
-            self.lm_head.linear_layer.config = self.token_embed.config[::-1]
-            self.tie_weights()
-        else:
-            self.lm_head.accommodate()
-        self.vocab_size = self.token_embed.config[0]
-
-    def reset_cache(self):
-        if self.stem is not None:
-            self.stem.reset_cache()
-        for bl in self.blocks.layers:
-            bl.reset_cache()
-
-    def get_cache_length(self):
-        if not self.blocks.layers:
-            return 0
-        return self.blocks.layers[0].get_cache_length()
 
 class BigramLanguageModel(ModelBase):
     """ GPT：基本の構成（Embedding → Blocks → lm_head） """
@@ -297,8 +295,9 @@ def graph_plus(error_record=None, entropy_record=None, kldjsd_record=None,
 
         if kldjsd_record is None: # entropy飲みの場合だけ表示
             entropy_std = np.std(entropy_recordn, axis=-1) + entropy_offset
-            entropy_range = np.max(entropy_recordn, axis=-1) - np.min(entropy_recordn, axis=-1) \
-                                + entropy_offset
+            entropy_range = np.max(entropy_recordn, axis=-1) \
+                          - np.min(entropy_recordn, axis=-1) \
+                          + entropy_offset
             plt.plot(entropy_std.tolist(), label='std')
             plt.plot(entropy_range.tolist(), label='range')
     
@@ -317,7 +316,7 @@ def graph_plus(error_record=None, entropy_record=None, kldjsd_record=None,
             plt.hlines(kldjsd_offset, xmin, xmax, color='gray', label=labelo)
         plt.plot(kldjsd_recordn.tolist(), label=label, linestyle='--')
 
-    #plt.legend(bbox_to_anchor=(0, -0.1), loc='upper left', borderaxespad=0)#, fontsize=18)
+    #plt.legend(bbox_to_anchor=(0, -0.1), loc='upper left', borderaxespad=0)
     if ylim is not None:
         plt.ylim(ylim)
     plt.legend(ncols=ncols)
