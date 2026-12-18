@@ -131,43 +131,46 @@ class ModelBase:
 
     def generate(self, seed, max_tokens=1000,
                  stochastic=False, beta=2, skip_ids=None, end_ids=None,
-                 memory_size=1000, flush=True, use_cache=None,
+                 memory_size=None, flush=True, use_cache=None,
                  top_k=None, top_p=None):
         """
-        生成開始時にmemoryを末尾memory_size個に絞り、その先を生成する。
-        初回とキャッシュ不使用時は全履歴、キャッシュ使用中は末尾の1個を入力する。
-        offsetは生成開始時のmemory先頭を0とする入力開始位置。
-        sliding_window=Falseではblock_size到達で終了する
+        seedに続くトークンを生成し、seedを含む系列を返す。
+        sliding_window=Trueでは各予測の前にmemoryを末尾memory_size個に絞る。
+        positionは生成開始時の履歴先頭を0とした現在のmemory先頭位置。
+        offsetは同じ基準で表した今回の入力の先頭位置。
+        
         """
-        block_size = self.block_size
         if not isinstance(seed, np.ndarray):
             seed = np.array(seed)
+        if memory_size is None:
+            memory_size = self.block_size
         if flush:
             self.reset_memory()
         if self.memory is None:
             self.memory = seed.copy()
         else:    
             self.memory = np.concatenate((self.memory, seed))
-        if len(self.memory) > memory_size:
-            self.memory = self.memory[-memory_size:]
+
         gen_data = seed.copy()
+        position = 0                                    # 先頭の位置 
 
         cache_active = use_cache and self.cache_available
         if self.cache_available:
             self.reset_cache()
 
         for i in range(max_tokens - len(seed)):
-            if not self.sliding_window and len(self.memory) >= block_size:
-                break
+            if self.sliding_window and len(self.memory) > memory_size: # 窓の移動　
+                position += (len(self.memory) - memory_size) # 初回以外は+1
+                self.memory = self.memory[-memory_size:] # 窓の大きさ一定
 
-            # offset は memory 先頭から見た今回の入力の開始位置。
-            # 現在は K も memory の先頭から始まるので、offset は Tk - Tq と一致する。
+            # position は memory の先頭位置。offset は今回入力する系列の先頭位置。
+            # Attention内部の因果マスクには、別途 Tk - Tq が使われる。
             if cache_active and i > 0:
-                idx = self.memory[-1:].reshape(1, -1)
-                offset = len(self.memory) - 1
+                idx = self.memory[-1:].reshape(1, -1)    # 末尾の一つ
+                offset = position + len(self.memory) - 1 # 末尾の位置
             else:
-                idx = self.memory.reshape(1, -1)
-                offset = 0
+                idx = self.memory.reshape(1, -1)         # 先頭から末尾まで
+                offset = position                        # 先頭の位置
 
             next_idx = self.predict(idx, stochastic, beta, skip_ids,
                                     top_k=top_k, top_p=top_p,
