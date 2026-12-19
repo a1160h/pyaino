@@ -13,7 +13,7 @@
 #   LossFunctions / Regularizers / Neuron / common_function
 #
 # nucleus / HDFunctions は ufiesia には持ち込まない。
-# safe_np は数値安定化のための演算だけを引き継ぐ。
+# safe_np は数値安定化のための演算と add_atを引き継ぐ。
 # Config は ufiesia0 相当の最小構成を生成する。
 # `from ufiesia.Config import *` 後の `np = Config.np` は自動挿入しない。
 
@@ -365,6 +365,51 @@ def special_ranges(original: str, module_name: str, tree: ast.AST):
 SAFE_NP_SECTION = "#### 数値的に安定な演算"
 
 
+SAFE_NP_NAMES = {"sigmoid", "softplus", "inf", "matmul", "erf", "add_at"}
+
+
+def safe_np_add_at(source: str) -> str:
+    """CuPy の add_at と専用関数を、デコレータ・CUDA コードごと引き継ぐ。"""
+    required = {"_bf16_add_kernels", "add_at", "_prepare_scatter_view"}
+    lines = source.splitlines(keepends=True)
+    for branch in ast.parse(source).body:
+        if not isinstance(branch, ast.If):
+            continue
+        functions = [node for node in branch.body
+                     if isinstance(node, ast.FunctionDef) and node.name in required]
+        names = {node.name for node in functions}
+        if not names.intersection(required - {"add_at"}):
+            continue
+        if names != required or len(functions) != len(required):
+            raise RuntimeError(f"safe_np: incomplete CuPy add_at block: {sorted(names)}")
+
+        blocks = []
+        for node in functions:
+            first = node.decorator_list[0] if node.decorator_list else node
+            blocks.append("".join(lines[first.lineno - 1:node.end_lineno]).rstrip())
+
+        # ufiesia には HDArray がないので NumPy 側の _to_numpy は不要。
+        return """import numpy as _numpy
+
+if np.__name__ == "cupy":
+    from functools import lru_cache
+    _cupy = np
+    _cupy_asarray = np.asarray
+    try:
+        import cupyx as _cupyx
+    except ImportError:
+        _cupyx = None
+
+""" + "\n\n".join(blocks) + """
+
+else:
+    add_at = _numpy.add.at
+
+"""
+    # BF16 カーネル導入前の pyaino では従来どおり np.add.at に変換する。
+    return ""
+
+
 def safe_np_section(source: str) -> tuple[str, set[str]]:
     """数値安定化の節を抽出し、公開関数名と動的属性名を取得する。"""
     lines = source.splitlines(keepends=True)
@@ -395,6 +440,10 @@ def safe_np_section(source: str) -> tuple[str, set[str]]:
                     names.add(test.comparators[0].value)
     if not {"sigmoid", "softplus", "inf", "erf"} <= names:
         raise RuntimeError("safe_np: sigmoid / softplus / inf / erf definitions are missing")
+    add_at = safe_np_add_at(source)
+    if add_at:
+        section = add_at + section
+        names.add("add_at")
     return section, names
 
 
@@ -420,7 +469,7 @@ BACKWARD_DEFAULT_CLASSES = {
 
 
 def structural_transform(source: str, module_name: str, stable_names: set[str] | None = None) -> tuple[str, list[str]]:
-    stable_names = {"sigmoid", "softplus", "inf", "matmul", "erf"} if stable_names is None else stable_names
+    stable_names = SAFE_NP_NAMES if stable_names is None else stable_names
     original = source
     tree = ast.parse(original)
     uses_stable = any(isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
@@ -627,8 +676,8 @@ def structural_transform(source: str, module_name: str, stable_names: set[str] |
         line = re.sub(r"\bsnp\.([A-Za-z_]\w*)",
                       lambda m: m.group(0) if m.group(1) in stable_names
                       else "np." + m.group(1), line)
-        # safe_np.add_at は NumPy/CuPy の ufunc.at に対応する。
-        line = line.replace("np.add_at(", "np.add.at(")
+        # 旧版の np.add_at だけに限定し、snp.add_at は保持する。
+        line = re.sub(r"\bnp\.add_at(?=\s*\()", "np.add.at", line)
 
         out.extend(backward_scalar_fixes.get(i, []))
         out.append(line)
@@ -896,9 +945,11 @@ MODULE_HOOKS = {
 
 def convert_text(source: str, module_name: str, stable_names: set[str] | None = None) -> tuple[str, list[str]]:
     if module_name == "safe_np":
-        section, _ = safe_np_section(source)
+        section, names = safe_np_section(source)
         text = "# safe_np.py (generated from pyaino)\nfrom ufiesia.Config import *\n\n" + section
-        return text, ["numerical stability section retained"]
+        mode = ("CuPy BF16 add_at retained" if "add_at" in names
+                else "legacy safe_np: using np.add.at (no BF16 kernels)")
+        return text, ["numerical stability section retained", mode]
     notes = []
     text, more = structural_transform(source, module_name, stable_names)
     notes.extend(more)
@@ -911,7 +962,7 @@ def convert_text(source: str, module_name: str, stable_names: set[str] | None = 
 
 
 def audit_source(text: str, file_name: str, stable_names: set[str] | None = None) -> AuditResult:
-    stable_names = {"sigmoid", "softplus", "inf", "matmul", "erf"} if stable_names is None else stable_names
+    stable_names = SAFE_NP_NAMES if stable_names is None else stable_names
     result = AuditResult(file=file_name)
     try:
         tree = ast.parse(text)
