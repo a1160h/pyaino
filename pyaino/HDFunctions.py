@@ -1,5 +1,5 @@
 # HDFunctions 
-# 20261201 A.Inoue
+# 20261221 A.Inoue
 
 from pyaino.Config import *
 from pyaino.nucleus import HDArray, HDFunction
@@ -730,7 +730,9 @@ class Transpose(HDFunction):
         #if self.axes is None:
         #    self.raxes = None
         #    return
-        self.raxes = np.argsort(np.array(self.axes)).tolist() # cupy対応
+        axes = np.array(self.axes)
+        # 負の軸番号を正規化してから逆置換を求める。
+        self.raxes = np.argsort(axes % axes.size).tolist()
         
     def __forward__(self, x):
         self.x = x

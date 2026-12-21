@@ -1,5 +1,5 @@
 # Functions 順伝播逆伝播双方に対応した関数
-# 20261207 A.Inoue
+# 20261221 A.Inoue
 
 from pyaino.Config import *
 from pyaino.nucleus import Function, HDArray
@@ -732,7 +732,9 @@ class Transpose(Function):
         return y
 
     def __backward__(self, gy):
-        axes = snp.argsort(np.array(self.axes)) # cupy対応
+        axes = np.array(self.axes)
+        # 負の軸番号を正規化してから逆置換を求める。
+        axes = snp.argsort(axes % axes.size)
         gx = snp.transpose(gy, axes.tolist())   # cupy対応 
         return gx
 
