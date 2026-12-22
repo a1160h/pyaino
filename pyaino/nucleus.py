@@ -181,44 +181,21 @@ class Function:
 
 
     def call_forward(self, *xs, **kwargs):
-        """ サブクラスの__forward__を数値計算として実行する """
-        # 入力はHDArrayのまま渡し、XArrayには変換しない。
-        # forward中のforwardはcreate_graph=Falseとして外側Functionへ統合する。
-        # 演算子オーバーロードが有効なら、その時点で有効なfamilyを一時的に抑止する。
-        
-        # 入出力のalias管理のためサブクラス実行前状態を把握
+        # グラフ用の入力はforwardに残し、数値演算にはデータを共有するviewを渡す。
         attrs_before = self.__dict__.copy() if self.called_in_forward else None
-
-        # サブクラスの実行
-        if Config.operator_state == 3:
-            with (using_config('create_graph', False),
-                  using_config('in_forward', True),
-                  OperatorOverload(False, HDF=Config.higher_derivative)):
-                  # overloadは現在の状態に合わせる   
-                ys = self.__forward__(*xs, **kwargs)
-        else:
-            with (using_config('create_graph', False),
-                  using_config('in_forward', True)):
-                ys = self.__forward__(*xs, **kwargs)
-
-        # サブクラス実行中に作られた入出力のaliasを記録
+        xs = tuple(x.view(np.ndarray) if isinstance(x, HDArray) else x for x in xs)
+        with using_config('create_graph', False), using_config('in_forward', True):
+            ys = self.__forward__(*xs, **kwargs)
         if attrs_before is not None:
             self.record_io_aliases(attrs_before, xs, ys)
         else:
             self.io_aliases = ()
-
         return ys
 
     def call_backward(self, *gys, **kwargs):
-        """ Functionの__backward__を数値計算として実行する。 """
-        if Config.operator_state == 3:
-            with (using_config('in_backward', True),
-                  OperatorOverload(False, HDF=Config.higher_derivative)):
-                gxs = self.__backward__(*gys, **kwargs)
-        else:        
-            with using_config('in_backward', True):
-                gxs = self.__backward__(*gys, **kwargs)
-        return gxs 
+        gys = tuple(gy.view(np.ndarray) if isinstance(gy, HDArray) else gy for gy in gys)
+        with using_config('in_backward', True):
+            return self.__backward__(*gys, **kwargs)
 
     def record_io_aliases(self, attrs_before, xs, ys):
         """ forward内で新たに保持した入出力配列の別名属性名を記録する """
@@ -346,7 +323,7 @@ class Function:
 
         if len(gys) != 0:               # 勾配が与えられた場合 
             gys = self.fix_grads(gys)
-        elif Config.backtrace_duration: # 勾配は変数から取得
+        elif backtrace_graph.current_func is self: # 勾配は変数から取得
             gys = self.get_grads()
         else:                           # デフォルト1
             gys = self.get_default_grads()
@@ -367,9 +344,8 @@ class Function:
         if gxs is None: # 20250605AI 
             return
 
-        # -- グラフ非生成時の短縮パス --
-        # バックトレース期間中でないならば__backward__()メソッドの結果をそのまま返せば良い
-        if not Config.backtrace_duration:
+        # 走査対象以外の関数は、呼び出し元に勾配を返すだけでよい
+        if backtrace_graph.current_func is not self:
             return gxs
         
         if not self.graph_exist: # forward中のforwardでグラフ生成しないことに対応
@@ -639,51 +615,48 @@ def print_data_class_etc(xs, comment=None):
         print(x_creator_generation)
 
 
-def backtrace_graph(y, seen_var=None, seen_func=None):
-    '''
-    HDAを入口として計算グラフを上流へ辿る
-    その際に保存した勾配を更新したい場合には、seen_varにてその対象であることを受渡す
-    以下、その手順
-    ① 入口のHDAのbackwadメソッドからbacktrace_graph関数が呼出される
-    ② 該HDAの勾配の初期値を設定する
-    　 １つに限定されるのでリストにはしない(HDFのbackwardメソッドでは複数に対応)
-    ③ 入口のHDAの親関数をfuncsに入れてバックトレース開始
-    ④ funcsをリストにして世代順にソートして、HDFを一つ取出す
-    ⑤ 継承元の関数のbackwardメソッドを呼出す
-    ⑥ 得られた勾配を入力変数に設定、このとき既出の変数かどうかで
-       勾配を加算または新たに設定
-    ⑦ Functionの入力の親関数を次に備えてfuncsに加える
-       その後④に戻って繰り返す
-    '''
-    if not y.creator:  
-        print('Quit backtracing.')
-        return
-    if seen_var  is None:
-        seen_var  = set() # 既出の変数のidを記録、seen_varの初期化により勾配は初期化 
-    if seen_func is None:
-        seen_func = set() # 既出の関数のidを記録 
+class BacktraceGraph:
+    """計算グラフを出力から入力へ辿り、各関数の逆伝播を呼び出す。"""
 
-    funcs = set()
-    funcs.update(y.creator)
-    seen_func.update((id(f) for f in y.creator))
-    if Config.backtrace_duration: # 20250506AI　
-        raise Exception('During backtrace another backtrace is called!')
-    Config.backtrace_duration = True
-    while funcs: # ループの中で関数fを関数リストfuncsから取出して上流へ辿っていく
-        flist = list(funcs)
-        flist.sort(key=lambda f: f.generation) # 世代の小さい順にソート
-        f = flist.pop() # flistから抽出,末尾 = 世代の大きいものから取出す　
-        funcs.remove(f) # funcsからも同じものを削除
-        debug_print(f'<trace> {f.__class__.__name__}', f'gen={f.generation}')
-        f.backward(seen_var=seen_var) # 関数の逆伝播を呼出す
-        for x in f.inputs:
-            if x is None:
-                continue  # 20260616AI
-            funcs.update(x.creator)
-            seen_func.update((id(f) for f in x.creator))
+    def __init__(self):
+        self.current_func = None
 
-    Config.backtrace_duration = False
-    return seen_var, seen_func    
+    def __call__(self, y, seen_var=None, seen_func=None):
+        if not y.creator:  
+            print('Quit backtracing.')
+            return
+        if seen_var  is None:
+            seen_var  = set() # 既出の変数のidを記録、seen_varの初期化により勾配は初期化 
+        if seen_func is None:
+            seen_func = set() # 既出の関数のidを記録 
+
+        funcs = set()
+        funcs.update(y.creator)
+        seen_func.update((id(f) for f in y.creator))
+        if self.current_func is not None:
+            raise Exception('During backtrace another backtrace is called!')
+        try:
+            while funcs: # ループの中で関数fを関数リストfuncsから取出して上流へ辿っていく
+                flist = list(funcs)
+                flist.sort(key=lambda f: f.generation) # 世代の小さい順にソート
+                f = flist.pop() # flistから抽出,末尾 = 世代の大きいものから取出す　
+                funcs.remove(f) # funcsからも同じものを削除
+                debug_print(f'<trace> {f.__class__.__name__}', f'gen={f.generation}')
+                self.current_func = f
+                f.backward(seen_var=seen_var) # 関数の逆伝播を呼出す
+                for x in f.inputs:
+                    if x is None:
+                        continue  # 20260616AI
+                    funcs.update(x.creator)
+                    seen_func.update((id(f) for f in x.creator))
+        finally:
+            self.current_func = None
+
+        return seen_var, seen_func
+
+
+backtrace_graph = BacktraceGraph()
+
 
 def gradient(y, x, create_graph=True):
     """ y=f(x)に対しdydxを返す """

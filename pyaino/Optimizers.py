@@ -1,5 +1,5 @@
 # Optimizers
-# 20261204 A.Inoue
+# 20261221 A.Inoue
 
 from pyaino.Config import *
 import copy
@@ -624,7 +624,7 @@ if __name__ == "__main__":
         opt = o()
         name = opt.__class__.__name__
         print(name)
-        x = np.array([[5.0]])
+        x = np.array([[5.0]], dtype=Config.dtype)
         trajectory = [x.reshape(-1).tolist()]
         for i in range(200):
             y  = func(x)

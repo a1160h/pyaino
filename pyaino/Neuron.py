@@ -1,5 +1,5 @@
 ﻿# Neuron
-# 20261219 A.Inoue
+# 20261221 A.Inoue
 
 import copy
 import warnings
@@ -787,7 +787,7 @@ class LinearLayerCrossEntropy(LinearLayer):
         if self.tile_size is not None and self.tile_size <= 0:
             raise ValueError('tile_size must be positive')
 
-    def forward(self, x, t=None, *, q=None, tau=1.0, **kwargs):
+    def __forward__(self, x, t=None, *, q=None, tau=1.0, **kwargs):
         self.x, self.t = x, t
         kd = t is None and q is not None # tがNoneかつqがNoneでないなら知識蒸留
         tau = float(tau) if kd else 1.0
@@ -864,7 +864,7 @@ class LinearLayerCrossEntropy(LinearLayer):
         loss = np.sum(loss) * (tau ** 2 / self.leading_size)
         return max_index, loss
 
-    def backward(self, *args, flush=True):
+    def __backward__(self, *args, flush=True):
         m, n = self.config
         x, t = self.x, self.t
         w, b, gamma = self.parameters()
