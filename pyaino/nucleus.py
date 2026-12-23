@@ -1,6 +1,6 @@
 # nucleus
 # define by runによる自動微分の核心モジュール
-# 20260919 A.Inoue
+# 20261223 A.Inoue
 
 from pyaino.Config import *
 import weakref
@@ -43,23 +43,9 @@ class HDArray(np.ndarray):
         obj.name = None
         return obj
 
-    def backtrace(self, grad=None, create_graph=False, seen_var=None, seen_func=None):
-        """ HDAを入口にしてグラフを辿って逆伝播開始する """
-        # グラフを辿る過程でcreate_graph=Trueでない限りグラフを生成しない
-        if not hasattr(self, 'generation'):
-            raise Exception(
-                'Inconsistent HDArray for backtrace. May created by numpy arithmetic.')
-        debug_print('\n<backtrace>',
-                    f"creator={[c.__class__.__name__ for c in self.creator]}",
-                    f'gen={self.generation}', f'shape={self.shape}',
-                    f'create_graph={create_graph or Config.higher_derivative}')
-        # -- 引数に従ってConfig.create_graphを設定して実行 seen_var, seen_funcは更新 --
-        with using_config('create_graph', create_graph or Config.higher_derivative): 
-            # 勾配が指定されたら自身のアトリビュートに設定
-            self.set_grad(grad)
-            # バックトレース実施
-            seen_var, seen_func = backtrace_graph(self, seen_var, seen_func)  
-        return seen_var, seen_func    
+    def backtrace(self, grad=None, create_graph=False):
+        """ 自身を起点として逆伝播を開始する """
+        computation_graph.backtrace(self, grad, create_graph)
 
     def reset(self):
         self.generation = 0
@@ -82,27 +68,7 @@ class HDArray(np.ndarray):
         # バックトレース中にグラフ生成するには勾配もHDArrayでなければならない
         self.grad = HDArray(grad) \
             if Config.create_graph and not isinstance(grad, HDArray)  else grad
-        
-    @property
-    def copyzz(self): # 仮処置(numpy/cupyと干渉するので除外)
-        """ 属性を継承しながら別のオブジェクト """
-        new = np.array(self, dtype=Config.dtype)
-        new = HDArray(new)
-        new.generation = self.generation
-        new.creator = self.creator
-        new.grad = self.grad
-        new.name = self.name
-        return new
 
-    @property
-    def copyz(self):
-        data = np.array(self, copy=True)
-        new = HDArray(data)
-        new.generation = self.generation
-        new.creator = self.creator.copy()
-        new.grad = self.grad
-        new.name = self.name
-        return new
 
 class XArray(np.ndarray):
     """
@@ -180,23 +146,6 @@ class Function:
             )            
 
 
-    def call_forward(self, *xs, **kwargs):
-        # グラフ用の入力はforwardに残し、数値演算にはデータを共有するviewを渡す。
-        attrs_before = self.__dict__.copy() if self.called_in_forward else None
-        xs = tuple(x.view(np.ndarray) if isinstance(x, HDArray) else x for x in xs)
-        with using_config('create_graph', False), using_config('in_forward', True):
-            ys = self.__forward__(*xs, **kwargs)
-        if attrs_before is not None:
-            self.record_io_aliases(attrs_before, xs, ys)
-        else:
-            self.io_aliases = ()
-        return ys
-
-    def call_backward(self, *gys, **kwargs):
-        gys = tuple(gy.view(np.ndarray) if isinstance(gy, HDArray) else gy for gy in gys)
-        with using_config('in_backward', True):
-            return self.__backward__(*gys, **kwargs)
-
     def record_io_aliases(self, attrs_before, xs, ys):
         """ forward内で新たに保持した入出力配列の別名属性名を記録する """
         ys = as_tuple(ys)
@@ -267,9 +216,29 @@ class Function:
             inputs, = inputs
             warnings.warn(self.__class__.__name__+' inputs packed in list or tuple.')
 
-        # -- 派生クラスの順伝播 inputsをそのままxsとして実行部へ渡す --
-        ys = self.call_forward(*inputs, **kwargs)    
-        ys = as_tuple(ys) 
+        # グラフ用のinputsは保持し、実際に演算に渡すxsで別名参照を調べる。
+        attrs_before = self.__dict__.copy() if self.called_in_forward else None
+        with using_config('in_forward', True):
+            if isinstance(self, HDFunction):
+                # 内部のHDFunctionによるグラフ生成は許し、演算子だけを一時停止する。
+                xs = inputs
+                if Config.operator_state == 3:
+                    with OperatorOverload(False, HDF=Config.higher_derivative):
+                        ys = self.__forward__(*xs, **kwargs)
+                else:
+                    ys = self.__forward__(*xs, **kwargs)
+            else:
+                xs = tuple(x.view(np.ndarray) if isinstance(x, HDArray) else x
+                           for x in inputs)
+                with using_config('create_graph', False):
+                    ys = self.__forward__(*xs, **kwargs)
+
+        if attrs_before is not None:
+            self.record_io_aliases(attrs_before, xs, ys)
+        else:
+            self.io_aliases = ()
+        del attrs_before, xs
+        ys = as_tuple(ys)
 
         # 属性保護が必要な場合だけ各出力をコピー 後日削除予定20260912AI
         if self.preserve_attr:
@@ -281,182 +250,41 @@ class Function:
         if not Config.create_graph:
             return ys[0] if len(ys)<=1 else ys # 後日単純化予定　
         
-        # -- 入出力対象にグラフ生成する --
-        # inputsをHDArrayにするが、元々そうでない場合には別物になる
-        # しかし元々HDArrayでないばらグラフは繋がっておらず問題なし
-        self.inputs = \
-            [x if x is None or (isinstance(x, HDArray) and hasattr(x, 'generation'))
-               else HDArray(x) for x in inputs]
-        if self.inputs: # inputsが無い場合には'0'のまま20260603AI              
-            self.generation = max(x.generation for x in self.inputs if x is not None)
-            
-        # 出力をgraph-readyなHDArrayにする
-        # HDFで__forward__内にraw outputのaliasを保持している場合は、
-        # graph outputへ差し替えてbackwardから同じ出力graphを参照できるようにする
-        outputs = [self.set_creator_and_generation(y) for y in ys]
+        # 入力は既存のグラフを引き継ぎ、出力は今回の演算の変数として用意する。
+        xs = [x if x is None or (isinstance(x, HDArray) and hasattr(x, 'generation'))
+              else HDArray(x) for x in inputs]
+        outputs = [HDArray(y) for y in ys]
+
+        computation_graph.build_graph(self, xs, outputs)
+
+        # HDFの逆伝播で参照する出力を、グラフに接続した変数に差し替える。
         if isinstance(self, HDFunction):
             self.replace_output_aliases(ys, outputs, inputs)
 
-        debug_print('  graph',
-            f"gen={[x.generation for x in self.inputs if x is not None]}",
-            f"-> {[o.generation for o in outputs]}",
-            f"shape={[x.shape if isinstance(x, np.ndarray) else x for x in self.inputs]}",
-            f"-> {[y.shape if isinstance(y, np.ndarray) else y for y in outputs]}")
-        # self.outputsはweakrefだが、その中身はoutputsと同一で生成者や世代も引継ぐ
-        self.outputs = [weakref.ref(y) if y is not None else y for y in outputs]
-
-        if Config.preserve_weakref_obj:
-            self.outputs_copy = [y() for y in self.outputs] # weakrefでdeadしない為に
-        self.graph_exist = True # 仮20241003
         return outputs[0] if len(outputs)<=1 else outputs
-    
-    def backward(self, *gys, seen_var=None, **kwargs):
-        # -- 出力の勾配を得るなどの準備 --
-        # backward中のforwardでグラフ生成の場合には、その実行前に、
-        # forwardのinputsになる変数をHDArrayにしておく必要がある
-        # すなわちgysは予めHDArrayにしておく必要がある
-        #
-        # HDArrayのbacktrace()メソッド実行時には、
-        # 高階微分をConfig.higher_derivativeであるか、
-        # または引数create_graphで直接指定するかによって、
-        # Config.create_graphをwith using_configで操作して実行
 
-        if len(gys) != 0:               # 勾配が与えられた場合 
+    def backward(self, *gys, **kwargs):
+        # 走査からも明示的な呼び出しと同じ形で出力勾配を受け取る。
+        if gys:
             gys = self.fix_grads(gys)
-        elif backtrace_graph.current_func is self: # 勾配は変数から取得
-            gys = self.get_grads()
-        else:                           # デフォルト1
+        else:
             gys = self.get_default_grads()
 
         debug_print(f'<backward> {self.__class__.__name__}',
                     f'create_graph={Config.create_graph}')
 
-        if seen_var is None:
-            seen_var = set()
-
         # -- 派生クラスの逆伝播 --
-        gxs = self.call_backward(*gys, **kwargs)
+        if not isinstance(self, HDFunction):
+            gys = tuple(gy.view(np.ndarray) if isinstance(gy, HDArray) else gy
+                        for gy in gys)
+        with using_config('in_backward', True):
+            gxs = self.__backward__(*gys, **kwargs)
 
         # forwardの中から呼ばれた場合の早期解放
         if self.called_in_forward and not isinstance(self, HDFunction): 
             self.release_io_aliases()
             self.outputs = None
-        if gxs is None: # 20250605AI 
-            return
-
-        # 走査対象以外の関数は、呼び出し元に勾配を返すだけでよい
-        if backtrace_graph.current_func is not self:
-            return gxs
-        
-        if not self.graph_exist: # forward中のforwardでグラフ生成しないことに対応
-            return gxs
-
-        # -- 勾配を入力変数に設定 --
-        gxs = as_tuple(gxs)
-        self.set_input_grads(gxs, seen_var)
-               
-        return gxs[0] if len(gxs)<=1 else gxs
-        
-    def set_input_grads(self, gxs, seen_var):
-        """  backwardで得た勾配を入力変数へ設定する """
-        for x, gx in zip(self.inputs, gxs):
-
-            if not isinstance(x, HDArray):
-                warnings.warn(self.__class__.__name__+'non HDArray variable for backward.')
-                x = self.fix_inconsistent_variable(x, seen_var)
-                        # xは別物になるため返り値で反映必要                　
-
-            gx_generation = getattr(gx, 'generation', 0)
-            gx_creator = getattr(gx, 'creator', ())
-            
-            if id(x) not in seen_var:    
-                if Config.create_graph:
-                    x.grad = HDArray(gx.copy())
-                    x.grad.generation = gx_generation
-                    x.grad.creator = set(gx_creator)
-                    if gx_creator:
-                        self.gx_creator_update(x, gx)
-                else:
-                    x.grad = gx.copy()
-
-                seen_var.add(id(x))
-
-            else:
-                x.grad += gx # x.gradのidを変えない
-                             # (この操作で関数の定義次第ではgysが影響を受けるので要注意)
-                if Config.create_graph:
-                    self.assert_graph_ready(x.grad)
-                    x.grad.generation = max(x.grad.generation, gx_generation)
-                    x.grad.creator.update(gx_creator)
-                    if gx_creator:
-                        self.gx_creator_update(x, gx)
-                        # x.gradに併合されたgx側の計算グラフの辻褄合わせ
-
-            if gx is not None: # 勾配が帰らないような引数を持つ関数もありうる
-                if x.grad is None:
-                    print(id(x), 'in', seen_var, 'whereas', x.grad is None)
-                    raise Exception("x is in seen_var, but, who's gradient is None")
-
-    def assert_graph_ready(self, x):
-        """ 高階微分用のgraph-readyなHDArrayであることを確認する """
-        if not isinstance(x, HDArray):
-            raise TypeError(f'{self.__class__.__name__}: '
-                            f'non HDArray found during graph construction: {type(x)}')
-        if not hasattr(x, 'generation') or not hasattr(x, 'creator'):
-            raise RuntimeError(f'{self.__class__.__name__}: '
-                               'inconsistent HDArray found during graph construction.')
-
-    def is_graph_ready(self, x):
-        return (isinstance(x, HDArray)
-                and hasattr(x, 'generation')
-                and hasattr(x, 'creator'))
-
-    def assert_graph_ready(self, x):
-        """ 高階微分用のgraph-readyなHDArrayであることを確認する """
-        if not isinstance(x, HDArray):
-            raise TypeError(f'{self.__class__.__name__}: '
-                            f'non HDArray found during graph construction: {type(x)}')
-        if not self.is_graph_ready(x):
-            raise RuntimeError(f'{self.__class__.__name__}: '
-                               'inconsistent HDArray found during graph construction.')
-
-    
-    def gx_creator_update(self, x, gx):
-        """ gxの生成者の出力==gxそのものをx.gradで置換える(弱参照に注意) """
-        for gxc in gx.creator:
-            gxc.outputs = [weakref.ref(x.grad) for y in gxc.outputs if id(gx)==id(y())]
-
-    def fix_inconsistent_variable(self, x, seen_var):
-        id_x_old = id(x)           # 元のid
-        msg = 'During backward() of {} got non HDArray variable. {} id {} '\
-        .format(self.__class__.__name__, type(x), id_x_old)   
-        x = HDArray(x)             # 新たにHDArrayにするとidが変わる
-        x.grad = np.zeros_like(x, dtype=Config.dtype) # 勾配を初期化
-        id_x_new = id(x)           # HDArrayにした後のid
-        msg += str(id_x_new)       # これをmsgに追加
-        warnings.warn(msg)         # waringの出力、停止しないで続行
-        seen_var.discard(id_x_old) # 削除ただし、無くてもエラーしない
-        seen_var.add(id_x_new)     # 追加 
-        return x
-
-    def get_outputs(self):
-        """ アトリビュートに保存した出力を順伝播の際の出力と同じ形式で得る """
-        outputs = [y() if isinstance(y, weakref.ReferenceType)
-                       else y for y in self.outputs]
-        return outputs[0] if len(outputs)<=1 else outputs        
-
-    def get_grads(self):
-        """ 変数に設定された勾配（Noneなら0）を取得する """
-        gys = []
-        for y, y_shape in zip(self.outputs, self.output_shapes):
-            if isinstance(y, weakref.ReferenceType):
-                y = y()
-            if y is not None and hasattr(y, 'grad') and y.grad is not None:
-                gy = y.grad
-            else:
-                gy = np.zeros(y_shape, dtype=Config.dtype)
-            gys.append(gy)
-        return gys
+        return gxs
 
     def get_default_grads(self, default=1):
         """ default勾配をoutput_shapesに合わせて返す """
@@ -474,13 +302,6 @@ class Function:
                else np.broadcast_to(asndarray(gy), y_shape) 
                for gy, y_shape in zip(gys, self.output_shapes)]
         return gys
-
-    def set_creator_and_generation(self, y):
-        """ HDAの親関数を設定して、親関数+1に世代を設定する """
-        y = HDArray(y)
-        y.generation = self.generation + 1
-        y.creator.add(self) 
-        return y
 
     def __forward__(self, *args, **kwargs):
         raise NotImplementedError()
@@ -566,37 +387,9 @@ class HDFunction(Function):
     graph生成時にはnucleusがraw outputのaliasをgraph outputへ差し替える
 
     '''
-    def call_forward(self, *xs, **kwargs):
-        """
-        HDFunctionの__forward__を実行
+    pass
 
-        通常の演算子式だけを一時的に抑止する一方、create_graphは抑止しないため、
-        明示的に呼ばれたHDFunctionは内部graphを生成
-        """
-        attrs_before = self.__dict__.copy() if self.called_in_forward else None
 
-        if Config.operator_state == 3:
-            with (using_config('in_forward', True),
-                  OperatorOverload(False, HDF=Config.higher_derivative)):
-                    ys = self.__forward__(*xs, **kwargs)
-        else:
-            with using_config('in_forward', True):
-                ys = self.__forward__(*xs, **kwargs)
-
-        if attrs_before is not None:
-            self.record_io_aliases(attrs_before, xs, ys)
-        else:
-            self.io_aliases = ()
-
-        return ys
-    
-    def call_backward(self, *gys, **kwargs):
-        """ HDFunctionの__backward__はoperator overload状態をそのまま受け継ぐ """
-        with using_config('in_backward', True):
-            gxs = self.__backward__(*gys, **kwargs)
-        return gxs    
-   
-   
 def print_data_class_etc(xs, comment=None):
     xs = (xs,) if type(xs) not in(tuple, list) else xs # 常にタプルかリストにする
     for x in xs:
@@ -615,52 +408,173 @@ def print_data_class_etc(xs, comment=None):
         print(x_creator_generation)
 
 
-class BacktraceGraph:
-    """計算グラフを出力から入力へ辿り、各関数の逆伝播を呼び出す。"""
+class ComputationGraph:
+    """入出力変数と関数を接続し、逆伝播の走査と勾配の登録を管理する。正常終了・例外とも次の走査までIDを残す。"""
 
     def __init__(self):
         self.current_func = None
+        self.seen_var = set()   # 今回の走査で入力勾配を登録した変数のID
+        self.seen_func = set()  # 発見した関数のID（実行順や完了は表さない）
 
-    def __call__(self, y, seen_var=None, seen_func=None):
-        if not y.creator:  
-            print('Quit backtracing.')
-            return
-        if seen_var  is None:
-            seen_var  = set() # 既出の変数のidを記録、seen_varの初期化により勾配は初期化 
-        if seen_func is None:
-            seen_func = set() # 既出の関数のidを記録 
+    def build_graph(self, f, inputs, outputs):
+        """forwardで用意した入出力変数を、関数fを介して接続する。"""
+        f.inputs = inputs
+        if f.inputs:
+            f.generation = max(x.generation for x in f.inputs if x is not None)
 
-        funcs = set()
-        funcs.update(y.creator)
-        seen_func.update((id(f) for f in y.creator))
+        for y in outputs:
+            y.generation = f.generation + 1
+            y.creator.add(f)
+
+        debug_print('  graph',
+            f"gen={[x.generation for x in f.inputs if x is not None]}",
+            f"-> {[o.generation for o in outputs]}",
+            f"shape={[x.shape if isinstance(x, np.ndarray) else x for x in f.inputs]}",
+            f"-> {[y.shape if isinstance(y, np.ndarray) else y for y in outputs]}")
+        # f.outputsはweakrefだが、その中身はoutputsと同一で生成者や世代も引継ぐ
+        f.outputs = [weakref.ref(y) if y is not None else y for y in outputs]
+
+        if Config.preserve_weakref_obj:
+            f.outputs_copy = [y() for y in f.outputs] # weakrefでdeadしない為に
+        f.graph_exist = True # 仮20241003
+
+    def get_grads(self, f):
+        """ 変数に設定された勾配（Noneなら0）を取得する """
+        gys = []
+        for y, y_shape in zip(f.outputs, f.output_shapes):
+            if isinstance(y, weakref.ReferenceType):
+                y = y()
+            if y is not None and hasattr(y, 'grad') and y.grad is not None:
+                gy = y.grad
+            else:
+                gy = np.zeros(y_shape, dtype=Config.dtype)
+            gys.append(gy)
+        return gys
+
+    def set_input_grads(self, f, gxs):
+        """  backwardで得た勾配を入力変数へ設定する """
+        for x, gx in zip(f.inputs, gxs):
+
+            if not isinstance(x, HDArray):
+                warnings.warn(f.__class__.__name__+'non HDArray variable for backward.')
+                x = self.fix_inconsistent_variable(f, x)
+                        # xは別物になるため返り値で反映必要                　
+
+            gx_generation = getattr(gx, 'generation', 0)
+            gx_creator = getattr(gx, 'creator', ())
+            
+            if id(x) not in self.seen_var:
+                if Config.create_graph:
+                    x.grad = HDArray(gx.copy())
+                    x.grad.generation = gx_generation
+                    x.grad.creator = set(gx_creator)
+                    if gx_creator:
+                        self.gx_creator_update(x, gx)
+                else:
+                    x.grad = gx.copy()
+
+                self.seen_var.add(id(x))
+
+            else:
+                x.grad += gx # x.gradのidを変えない
+                             # (この操作で関数の定義次第ではgysが影響を受けるので要注意)
+                if Config.create_graph:
+                    self.assert_graph_ready(f, x.grad)
+                    x.grad.generation = max(x.grad.generation, gx_generation)
+                    x.grad.creator.update(gx_creator)
+                    if gx_creator:
+                        self.gx_creator_update(x, gx)
+                        # x.gradに併合されたgx側の計算グラフの辻褄合わせ
+
+            if gx is not None: # 勾配が帰らないような引数を持つ関数もありうる
+                if x.grad is None:
+                    print(id(x), 'in', self.seen_var, 'whereas', x.grad is None)
+                    raise Exception("x is in seen_var, but, who's gradient is None")
+
+    def is_graph_ready(self, x):
+        return (isinstance(x, HDArray)
+                and hasattr(x, 'generation')
+                and hasattr(x, 'creator'))
+
+    def assert_graph_ready(self, f, x):
+        """ 高階微分用のgraph-readyなHDArrayであることを確認する """
+        if not isinstance(x, HDArray):
+            raise TypeError(f'{f.__class__.__name__}: '
+                            f'non HDArray found during graph construction: {type(x)}')
+        if not self.is_graph_ready(x):
+            raise RuntimeError(f'{f.__class__.__name__}: '
+                               'inconsistent HDArray found during graph construction.')
+
+    
+    def gx_creator_update(self, x, gx):
+        """ gxの生成者の出力==gxそのものをx.gradで置換える(弱参照に注意) """
+        for gxc in gx.creator:
+            gxc.outputs = [weakref.ref(x.grad) for y in gxc.outputs if id(gx)==id(y())]
+
+    def fix_inconsistent_variable(self, f, x):
+        id_x_old = id(x)           # 元のid
+        msg = 'During backward() of {} got non HDArray variable. {} id {} '\
+        .format(f.__class__.__name__, type(x), id_x_old)
+        x = HDArray(x)             # 新たにHDArrayにするとidが変わる
+        x.grad = np.zeros_like(x, dtype=Config.dtype) # 勾配を初期化
+        id_x_new = id(x)           # HDArrayにした後のid
+        msg += str(id_x_new)       # これをmsgに追加
+        warnings.warn(msg)         # waringの出力、停止しないで続行
+        self.seen_var.discard(id_x_old) # 削除ただし、無くてもエラーしない
+        self.seen_var.add(id_x_new)
+        return x
+
+    def backtrace(self, y, grad=None, create_graph=False):
+        """変数yから生成元を辿り、各関数の入力変数に勾配を登録する。"""
         if self.current_func is not None:
-            raise Exception('During backtrace another backtrace is called!')
-        try:
-            while funcs: # ループの中で関数fを関数リストfuncsから取出して上流へ辿っていく
-                flist = list(funcs)
-                flist.sort(key=lambda f: f.generation) # 世代の小さい順にソート
-                f = flist.pop() # flistから抽出,末尾 = 世代の大きいものから取出す　
-                funcs.remove(f) # funcsからも同じものを削除
-                debug_print(f'<trace> {f.__class__.__name__}', f'gen={f.generation}')
-                self.current_func = f
-                f.backward(seen_var=seen_var) # 関数の逆伝播を呼出す
-                for x in f.inputs:
-                    if x is None:
-                        continue  # 20260616AI
-                    funcs.update(x.creator)
-                    seen_func.update((id(f) for f in x.creator))
-        finally:
-            self.current_func = None
+            raise RuntimeError(
+                f'Backtrace is already running in {self.current_func.__class__.__name__}.')
 
-        return seen_var, seen_func
+        self.seen_var.clear()
+        self.seen_func.clear()
+        with using_config('create_graph', create_graph or Config.higher_derivative):
+            if not hasattr(y, 'generation'):
+                raise Exception(
+                    'Inconsistent HDArray for backtrace. May created by numpy arithmetic.')
+            debug_print('\n<backtrace>',
+                        f"creator={[c.__class__.__name__ for c in y.creator]}",
+                        f'gen={y.generation}', f'shape={y.shape}',
+                        f'create_graph={create_graph or Config.higher_derivative}')
+            y.set_grad(grad)
+            funcs = set(y.creator)
+
+            try:
+                self.seen_func.update(id(f) for f in funcs)
+                while funcs:
+                    f = max(funcs, key=lambda f: f.generation)
+                    funcs.remove(f)
+                    debug_print(f'<trace> {f.__class__.__name__}', f'gen={f.generation}')
+                    self.current_func = f
+                    gys = self.get_grads(f)
+                    gxs = f.backward(*gys)
+                    if gxs is not None and f.graph_exist:
+                        self.set_input_grads(f, as_tuple(gxs))
+
+                    for x in f.inputs:
+                        if x is None:
+                            continue
+                        funcs.update(x.creator)
+                        self.seen_func.update(id(g) for g in x.creator)
+            finally:
+                self.current_func = None
+
+    # STEP3cまでの呼び出し方も維持する。
+    __call__ = backtrace
 
 
-backtrace_graph = BacktraceGraph()
+computation_graph = ComputationGraph()
+BacktraceGraph = ComputationGraph
+backtrace_graph = computation_graph
 
 
 def gradient(y, x, create_graph=True):
     """ y=f(x)に対しdydxを返す """
-    y.backtrace(create_graph=create_graph)
+    computation_graph.backtrace(y, create_graph=create_graph)
     return x.grad
 
 
@@ -718,12 +632,9 @@ class CompositFunction:
         elif len(goutputs)!=len(self.outputs):
             raise Exception('Invalid arguments specified.') 
         
-        seen_var = set()
-        for o, g in zip(self.outputs, goutputs):
-            #o.set_grad(g) # 出力に勾配を設定 <= backtraceの引数に勾配を指定できれば不要
-            #with using_config('derivative', True):
-            #    seen_var = o.backtrace(grad=g, seen_var=seen_var)
-            seen_var = o.backtrace(grad=g, seen_var=seen_var) # 仮20250515AI
+        # 出力ごとに独立して走査する。走査間の勾配は合算しない。
+        for y, gy in zip(self.outputs, goutputs):
+            y.backtrace(grad=gy)
         debug_print(f'<composite backward> {self.__class__.__name__}',
                     f'input_shape={[i.shape for i in self.inputs]}')
         ginputs = [np.zeros_like(i, dtype=Config.dtype) if i.grad is None
