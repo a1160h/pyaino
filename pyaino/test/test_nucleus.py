@@ -1,6 +1,6 @@
 """pyaino.nucleus の回帰試験。IDLEのF5、または python -m pyaino.test.test_nucleus。
 引数なしではNumPyと導入済みのCuPyを試験。引数 numpy / cupy で個別実行。
-通常微分14件、高階微分11件、走査状態5件、backtrace 9件、AttentionCore 2件の計41件に、ComputationGraphの7件を追加。
+通常微分14件、高階微分11件、走査状態5件、backtrace 9件、AttentionCore 2件、グラフ管理9件、高階微分の追加確認2件の計52件。
 モード間の状態の持ち越しとCuPyでの終了時障害を切り分けるため、各組を別プロセスで実行する。
 """
 import importlib.util
@@ -336,7 +336,7 @@ def state(backend):
     result = y.backtrace()
     assert result is None
     assert trace.seen_var is sv and trace.seen_func is sf
-    assert sv == {id(v), id(b.inputs[0])} and sf == {id(a), id(b)}
+    assert sv == {id(y), id(v), id(b.inputs[0])} and sf == {id(a), id(b)}
     assert events == [b, a] and v.grad.item() == 4
     idle()
     print('PASS order and graph-owned sets')
@@ -350,8 +350,9 @@ def state(backend):
 
     p = Parent()
     v = x()
-    p(v).backtrace()
-    assert sv == {id(v)} and sf == {id(p)}
+    root = p(v)
+    root.backtrace()
+    assert sv == {id(root), id(v)} and sf == {id(p)}
     assert events[-1] is p and v.grad.item() == 2
     idle()
     print('PASS direct child keeps parent as current_func')
@@ -368,12 +369,13 @@ def state(backend):
                 raise AssertionError('nested trace was accepted')
             assert trace.current_func is self
             assert other.grad is None and sf == {id(self), id(tail)}
-            assert sv == {id(mid)}
+            assert sv == {id(root), id(mid)}
             return gy * 2
 
     mid = Nested()(x())
     tail = Probe()
-    tail(mid).backtrace()
+    root = tail(mid)
+    root.backtrace()
     idle()
     print('PASS reentry blocked')
 
@@ -384,18 +386,20 @@ def state(backend):
 
     broken, tail = Broken(), Probe()
     mid = broken(x())
+    root = tail(mid)
     try:
-        tail(mid).backtrace()
+        root.backtrace()
     except RuntimeError as exc:
         assert str(exc) == 'intentional'
     else:
         raise AssertionError('missing exception')
     idle()
-    assert sv == {id(mid)} and sf == {id(broken), id(tail)}
+    assert sv == {id(root), id(mid)} and sf == {id(broken), id(tail)}
     v = x()
     after = Probe()
-    after(v).backtrace()
-    assert sv == {id(v)} and sf == {id(after)}
+    root = after(v)
+    root.backtrace()
+    assert sv == {id(root), id(v)} and sf == {id(after)}
     assert v.grad.item() == 2
     idle()
     print('PASS exception cleanup and next trace')
@@ -449,7 +453,7 @@ def backtrace(backend):
     print('PASS explicit backward leaves trace unchanged')
 
     x.backtrace(grad=4)
-    assert not sv and not sf and graph.current_func is None and x.grad.item()==4
+    assert sv == {id(x)} and not sf and graph.current_func is None and x.grad.item()==4
     print('PASS leaf resets previous trace')
 
     x = n.HDArray(data())
@@ -621,7 +625,7 @@ def graph_checks(backend, high):
     v, h = data(), Twice()
     z = h(v)
     other.backtrace(z, grad=4)
-    assert v.grad.item() == 8 and other.seen_var == {id(v)}
+    assert v.grad.item() == 8 and other.seen_var == {id(z), id(v)}
     assert other.seen_func == {id(h)} and other.current_func is None
     assert snapshot == (graph.seen_var, graph.seen_func)
     print('PASS registration belongs to the traversing graph')
@@ -640,9 +644,39 @@ def graph_checks(backend, high):
         def __backward__(self, gy):
             return None
     v = data()
-    Stop()(v).backtrace()
-    assert v.grad is None and not graph.seen_var and graph.current_func is None
+    root = Stop()(v)
+    root.backtrace()
+    assert v.grad is None and graph.seen_var == {id(root)}
+    assert graph.current_func is None
     print('PASS None skips gradient registration')
+
+    # 一回の順伝播で得た二つの出力を保持したまま、起点を切り替える。
+    class TwoOutputs(n.Function):
+        def __forward__(self, x):
+            return 2 * x, 3 * x
+
+        def __backward__(self, gy, gz):
+            self.received = (gy.item(), gz.item())
+            return 2 * gy + 3 * gz
+
+    x, f = data(), TwoOutputs()
+    y, z = f(x)
+    for label, root, expected_gys, expected_gx in (
+        ('y', y, (1, 0), 2),
+        ('z after y', z, (0, 1), 3),
+        ('y after z', y, (1, 0), 2),
+    ):
+        root.backtrace()
+        assert graph.seen_var == {id(root), id(x)}
+        assert f.received == expected_gys, (label, f.received)
+        assert x.grad.item() == expected_gx, (label, x.grad)
+        print('PASS two outputs', label, 'gx', expected_gx)
+
+    total = y + z
+    total.backtrace()
+    assert graph.seen_var == {id(total), id(y), id(z), id(x)}
+    assert f.received == (1, 1) and x.grad.item() == 5
+    print('PASS two outputs y+z gx 5')
 
 
 def worker(backend, mode):
@@ -666,7 +700,7 @@ def worker(backend, mode):
 
 
 GROUPS = (('derivative', 14), ('higher_derivative', 11), ('state', 5), ('backtrace', 9),
-          ('EntropyDivergence', 1), ('JSDivergence', 1), ('graph', 5), ('graph_hd', 2))
+          ('EntropyDivergence', 1), ('JSDivergence', 1), ('graph', 9), ('graph_hd', 2))
 
 
 WORKER_SCRIPT = Path(__file__).resolve()
