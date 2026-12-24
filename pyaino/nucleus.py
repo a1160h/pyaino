@@ -217,7 +217,7 @@ class Function:
         ]
         outputs = [HDArray(y) for y in ys]
 
-        computation_graph.build_graph(self, self.inputs, outputs)
+        ComputationGraph.build_graph(self, self.inputs, outputs)
 
         # 出力をグラフに接続した変数に差し替える(HDFの逆伝播での参照に対応)
         if isinstance(self, HDFunction):
@@ -420,7 +420,8 @@ class ComputationGraph:
         self.seen_var = set()   # 今回の走査で勾配を登録した変数のID（起点を含む）
         self.seen_func = set()  # 発見した関数のID（実行順や完了は表さない）
 
-    def build_graph(self, f, inputs, outputs):
+    @staticmethod
+    def build_graph(f, inputs, outputs):
         """関数fの入出力を接続し、関数と出力変数の世代を設定する。"""
         if inputs:
             f.generation = max(x.generation for x in inputs if x is not None)
@@ -583,6 +584,7 @@ class CompositFunction:
     def __init__(self):
         self.inputs = None
         self.outputs = None
+        self.graph = ComputationGraph()  # 内部の逆伝播に使う走査状態を独立させる
         print(f'derivative={Config.derivative}',
               f'higher_derivative={Config.higher_derivative}',
               f'create_graph{Config.create_graph}')
@@ -622,7 +624,7 @@ class CompositFunction:
         
         # 出力ごとに独立して走査する。走査間の勾配は合算しない。
         for y, gy in zip(self.outputs, goutputs):
-            y.backtrace(grad=gy)
+            self.graph.backtrace(y, grad=gy)
         debug_print(f'<composite backward> {self.__class__.__name__}',
                     f'input_shape={[i.shape for i in self.inputs]}')
         ginputs = [np.zeros_like(i, dtype=Config.dtype) if i.grad is None
