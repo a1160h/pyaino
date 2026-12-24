@@ -1,6 +1,6 @@
 """pyaino.nucleus の回帰試験。IDLEのF5、または python -m pyaino.test.test_nucleus。
 引数なしではNumPyと導入済みのCuPyを試験。引数 numpy / cupy で個別実行。
-通常微分14件、高階微分11件、走査状態5件、backtrace 9件、AttentionCore 2件、グラフ管理9件、高階微分の追加確認2件の計52件。
+通常微分14件、高階微分11件、走査状態5件、backtrace 9件、AttentionCore 2件、グラフ管理9件、高階微分の追加確認2件、接続と独立走査8件の計60件。
 モード間の状態の持ち越しとCuPyでの終了時障害を切り分けるため、各組を別プロセスで実行する。
 """
 import importlib.util
@@ -679,6 +679,180 @@ def graph_checks(backend, high):
     print('PASS two outputs y+z gx 5')
 
 
+def independent_graph_checks(backend):
+    from pyaino import Config as cfg
+    from pyaino import nucleus as n
+    verify(cfg, n)
+    cfg.set_derivative(True)
+    np = cfg.Config.np
+    check(np.__name__ == backend, 'Wrong backend')
+    outer = n.computation_graph
+
+    def data():
+        return np.array([2.0], dtype=cfg.Config.dtype)
+
+    def snapshot(g):
+        return g.current_func, g.seen_var.copy(), g.seen_func.copy()
+
+    # 接続はクラスから直接呼べる。既存の走査記録には触れない。
+    assert isinstance(vars(n.ComputationGraph)['build_graph'], staticmethod)
+    x = n.HDArray(data())
+    (x * x).backtrace()
+    before = snapshot(outer)
+    f, y = n.Function(), n.HDArray(data())
+    x.generation = 4
+    n.ComputationGraph.build_graph(f, [x], [y])
+    assert f.generation == 4 and f.graph_exist
+    assert y.generation == 5 and y.creator == {f}
+    assert snapshot(outer) == before
+    print('PASS static build_graph and generation')
+
+    # グローバルなインスタンスのメソッドを経由していないことを確認する。
+    def unexpected(*args):
+        raise AssertionError('forward called the global instance')
+    outer.build_graph = unexpected
+    try:
+        x = n.HDArray(data())
+        y = x * x
+        assert y.generation == 1 and len(y.creator) == 1
+        assert snapshot(outer) == before
+    finally:
+        del outer.build_graph
+    print('PASS forward uses class-level connection')
+
+    class Composite(n.CompositFunction):
+        def _forward(self, x):
+            return x * x
+
+    a, b = Composite(), Composite()
+    assert isinstance(a.graph, n.ComputationGraph)
+    assert len({id(g) for g in (a.graph, b.graph, outer)}) == 3
+    with cfg.using_config('create_graph', False):
+        a(data())
+        assert a.backward(3).item() == 12
+        assert a.graph.seen_var == {id(a.inputs[0]), id(a.outputs[0])}
+        assert a.graph.seen_func == {id(f) for f in a.outputs[0].creator}
+        first = snapshot(a.graph)
+        assert snapshot(b.graph) == (None, set(), set())
+        b(data())
+        assert b.backward().item() == 4
+        assert snapshot(a.graph) == first and snapshot(outer) == before
+        assert a.graph.seen_var.isdisjoint(b.graph.seen_var)
+        assert a.graph.seen_func.isdisjoint(b.graph.seen_func)
+    print('PASS independent instances and explicit backward')
+
+    # create_graph=True では従来どおり外側のグラフを使う。
+    c = Composite()
+    x = n.HDArray(data())
+    y = c(x)
+    y.backtrace()
+    assert x.grad.item() == 4 and id(x) in outer.seen_var
+    assert snapshot(c.graph) == (None, set(), set())
+    try:
+        c.backward()
+    except NotImplementedError:
+        pass
+    else:
+        raise AssertionError('explicit backward in graph mode')
+    print('PASS graph-enabled forward uses outer graph')
+
+    class Block(n.Function):
+        def __init__(self, part):
+            super().__init__()
+            self.part = part
+
+        def __forward__(self, x):
+            assert type(x) is np.ndarray
+            return self.part.forward(x)
+
+        def __backward__(self, gy):
+            assert outer.current_func is self
+            state = snapshot(outer)
+            try:
+                return self.part.backward(gy)
+            finally:
+                assert snapshot(outer) == state
+                assert self.part.graph.current_func is None
+                assert not cfg.Config.create_graph
+
+    def nested(seed, expected):
+        part = Composite()
+        block = Block(part)
+        x = n.HDArray(data())
+        u = block(x)
+        root = u + x
+        assert part.inputs[0] is not x
+        root.backtrace(grad=seed)
+        assert root.item() == 6 and x.grad.item() == expected
+        assert part.inputs[0].grad.item() == 4 * seed
+        assert outer.seen_var == {id(root), id(u), id(x)}
+        assert outer.seen_func == {id(block), id(next(iter(root.creator)))}
+        assert part.graph.seen_var == {id(part.inputs[0]), id(part.outputs[0])}
+        assert len(part.graph.seen_func) == 1
+        assert outer.seen_func.isdisjoint(part.graph.seen_func)
+        assert outer.current_func is None and cfg.Config.create_graph
+
+    nested(1, 5)
+    print('PASS nested square plus direct branch gx 5')
+    nested(3, 15)
+    print('PASS nested weighted branch gx 15')
+
+    class InnerError(Exception):
+        pass
+
+    class Guard(n.Function):
+        def __forward__(self, x):
+            return 2 * x
+
+        def __backward__(self, gy):
+            assert outer.current_func is block
+            assert part.graph.current_func is self
+            state = snapshot(part.graph)
+            root = part.outputs[0]
+            seed = root.grad
+            try:
+                part.graph.backtrace(root, grad=99)
+            except RuntimeError as exc:
+                assert 'already running' in str(exc)
+            else:
+                raise AssertionError('same graph reentry allowed')
+            assert root.grad is seed and snapshot(part.graph) == state
+            if part.fail:
+                raise InnerError()
+            return 2 * gy
+
+    class Guarded(n.CompositFunction):
+        def _forward(self, x):
+            return Guard()(x)
+
+    part = Guarded()
+    block = Block(part)
+    part.fail = True
+    x = n.HDArray(data())
+    root = block(x)
+    try:
+        root.backtrace()
+    except InnerError:
+        pass
+    else:
+        raise AssertionError('inner exception lost')
+    assert outer.current_func is None and part.graph.current_func is None
+    assert cfg.Config.create_graph and not cfg.Config.in_backward
+    assert outer.seen_var == {id(root)}
+    assert part.graph.seen_var == {id(part.outputs[0])}
+    print('PASS nested exception cleanup and independent records')
+
+    part.fail = False
+    new_x = n.HDArray(data())
+    new_root = block(new_x)
+    new_root.backtrace(grad=3)
+    assert new_x.grad.item() == 6
+    assert outer.seen_var == {id(new_root), id(new_x)}
+    assert part.graph.seen_var == {id(part.outputs[0]), id(part.inputs[0])}
+    assert outer.current_func is None and part.graph.current_func is None
+    print('PASS same-instance reentry blocked and fresh forward recovers')
+
+
 def worker(backend, mode):
     check(__debug__, 'Run without Python optimization')
     if backend == 'numpy':
@@ -690,6 +864,8 @@ def worker(backend, mode):
         return run(backend, mode)
     if mode in ('graph', 'graph_hd'):
         graph_checks(backend, mode == 'graph_hd')
+    elif mode == 'independent':
+        independent_graph_checks(backend)
     elif mode == 'state':
         state(backend)
     elif mode == 'backtrace':
@@ -700,7 +876,7 @@ def worker(backend, mode):
 
 
 GROUPS = (('derivative', 14), ('higher_derivative', 11), ('state', 5), ('backtrace', 9),
-          ('EntropyDivergence', 1), ('JSDivergence', 1), ('graph', 9), ('graph_hd', 2))
+          ('EntropyDivergence', 1), ('JSDivergence', 1), ('graph', 9), ('graph_hd', 2), ('independent', 8))
 
 
 WORKER_SCRIPT = Path(__file__).resolve()
@@ -718,7 +894,7 @@ def run_group(backend, mode, expected):
           and not any(line.startswith('FAIL ') for line in lines))
     if ok:
         for line in lines:
-            if mode in ('graph', 'graph_hd') and line.startswith('PASS '):
+            if mode in ('graph', 'graph_hd', 'independent') and line.startswith('PASS '):
                 print(line)
             elif line.startswith(('  inside forward/', 'Config file:', 'NOTE:', 'PASS Entropy', 'PASS JS')):
                 print(line)
