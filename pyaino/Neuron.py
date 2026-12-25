@@ -1,19 +1,18 @@
-﻿# Neuron
-# 20261221 A.Inoue
+# Neuron
+# 20261225 A.Inoue
 
 import copy
 import warnings
 import math
-from pyaino.Config import *
-from pyaino.nucleus import Function, CompositFunction
-from pyaino import Activators
-from pyaino import Optimizers
-from pyaino import common_function as cf
-from pyaino import LossFunctions as lf
-from pyaino import Functions as F
-from pyaino import safe_np as snp
-from pyaino import Regularizers
-from pyaino.Initializer import init_weight
+from ufiesia.Config import *
+from ufiesia import Activators
+from ufiesia import Optimizers
+from ufiesia import common_function as cf
+from ufiesia import LossFunctions as lf
+from ufiesia import Functions as F
+from ufiesia import safe_np as snp
+from ufiesia import Regularizers
+from ufiesia.Initializer import init_weight
 
 class Sequential:
     """ 複数の層を積み上げて一括して扱う """
@@ -272,16 +271,16 @@ class Sequential2:
             print('\n')
 
 #### ニューロンの基本機能 ##############################################
-class Parameter(Function):
+class Parameter:
     """ 学習可能な簡易パラメタ """
     def __init__(self, *size, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.size = size
         optimize = kwargs.pop('optimize', 'SGD') 
         self.w, self.grad_w = None, None
         self.optimizer_w = cf.eval_in_module(optimize, Optimizers, **kwargs)
 
-    def __forward__(self):
+    def forward(self):
         if self.w is None:
             self.init_parameter()
         return self.w
@@ -289,7 +288,7 @@ class Parameter(Function):
     def __call__(self):
         return self.forward()
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         self.grad_w = gy
 
     def init_parameter(self):
@@ -430,10 +429,10 @@ class WeightsAndBiases:
         self.n_accum = 0    
 
 #### ニューロンの基本機能 ##############################################
-class LinearLayer(Function):
+class LinearLayer:
     """ ニューロンの基本機能(Pytorch互換機能提供) """
     def __init__(self, *configuration, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         if   len(configuration) == 2:
             m, n = configuration
         elif len(configuration) == 1:
@@ -463,7 +462,7 @@ class LinearLayer(Function):
         self.config = m, self.config[1]
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
 
-    def __forward__(self, x, **kwargs):
+    def forward(self, x, **kwargs):
         if None in self.config:
             #print(self.__class__.__name__, 'input.shape', x.shape)
             self.fix_configuration(x.shape)
@@ -472,7 +471,7 @@ class LinearLayer(Function):
         y = self.dot_linear.forward(x, w, b, gamma)
         return y 
         
-    def __backward__(self, grad_y, flush=True):
+    def backward(self, grad_y, flush=True):
         grad_x, grad_w, grad_b, ggamma = self.dot_linear.backward(grad_y)
         self.parameters.set_gradient(grad_w, grad_b, ggamma, flush=flush) 
         grad_x = self.prephase.backward(grad_x, flush=flush)
@@ -483,6 +482,9 @@ class LinearLayer(Function):
 
     def accommodate(self):
         self.parameters.accommodate()
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
             
 #### ニューロンの基本機能 ##############################################
 class LinearLayerCrossEntropy_bkup(LinearLayer):
@@ -491,7 +493,7 @@ class LinearLayerCrossEntropy_bkup(LinearLayer):
         super().__init__(*configuration, **kwargs)
         self.tile_size = kwargs.pop('tile_size', None) #
        
-    def __forward__(self, x, t=None, **kwargs):       # kwargsは使わない
+    def forward(self, x, t=None, **kwargs):       # kwargsは使わない
         self.x, self.t = x, t
         if None in self.config:
             #print(self.__class__.__name__, 'input.shape', x.shape)
@@ -561,7 +563,7 @@ class LinearLayerCrossEntropy_bkup(LinearLayer):
         # 学習時の返りは慣習的に (pred, loss) にしておく
         return max_index, loss
         
-    def __backward__(self, *args): # argsは使わない
+    def backward(self, *args): # argsは使わない
         m, n = self.config
         x, t = self.x, self.t
         w, b, gamma = self.parameters()
@@ -631,7 +633,7 @@ class LinearLayerCrossEntropy_bkup2(LinearLayer):
             raise ValueError('q must contain finite nonnegative probabilities')
         return q
 
-    def __forward__(self, x, t=None, *, q=None, tau=1.0, **kwargs):
+    def forward(self, x, t=None, *, q=None, tau=1.0, **kwargs):
         kd = t is None and q is not None
         tau = float(tau) if kd else 1.0
         self.tau = tau
@@ -720,7 +722,7 @@ class LinearLayerCrossEntropy_bkup2(LinearLayer):
             loss = np.sum(loss) / self.leading_size
         return max_index, loss
 
-    def __backward__(self, *args):
+    def backward(self, *args):
         if not self._loss_mode:
             raise RuntimeError('backward() requires forward(x, t) or forward(x, q=q)')
 
@@ -787,7 +789,7 @@ class LinearLayerCrossEntropy(LinearLayer):
         if self.tile_size is not None and self.tile_size <= 0:
             raise ValueError('tile_size must be positive')
 
-    def __forward__(self, x, t=None, *, q=None, tau=1.0, **kwargs):
+    def forward(self, x, t=None, *, q=None, tau=1.0, **kwargs):
         self.x, self.t = x, t
         kd = t is None and q is not None # tがNoneかつqがNoneでないなら知識蒸留
         tau = float(tau) if kd else 1.0
@@ -864,7 +866,7 @@ class LinearLayerCrossEntropy(LinearLayer):
         loss = np.sum(loss) * (tau ** 2 / self.leading_size)
         return max_index, loss
 
-    def __backward__(self, *args, flush=True):
+    def backward(self, *args, flush=True):
         m, n = self.config
         x, t = self.x, self.t
         w, b, gamma = self.parameters()
@@ -879,7 +881,7 @@ class LinearLayerCrossEntropy(LinearLayer):
         ggamma = np.zeros_like(gamma) if self.scale else None
 
         if not kd:
-            targets = snp.reshape(t, (-1,))
+            targets = np.reshape(t, (-1,))
 
         for start in range(0, n, self.tile_size):
             end = min(start + self.tile_size, n)
@@ -898,9 +900,9 @@ class LinearLayerCrossEntropy(LinearLayer):
                 if rows.size:
                     # 各行の正解は1つなので、同じ座標を二度更新することはない。
                     cols = targets[rows] - start
-                    gz = snp.reshape(p_tile, (-1, end - start))
+                    gz = np.reshape(p_tile, (-1, end - start))
                     gz[rows, cols] -= 1
-                    gz = snp.reshape(gz, p_tile.shape)
+                    gz = np.reshape(gz, p_tile.shape)
                     gz = gz.astype(Config.dtype, copy=False)
                 gz /= self.leading_size
 
@@ -919,7 +921,7 @@ class LinearLayerCrossEntropy(LinearLayer):
 
 #### ニューロン関連共通部分 ##############################################
 
-class BaseLayer(Function):
+class BaseLayer:
     """ ニューロンの基本機能 """
     
     # 派生クラスの分類一覧を文字列で与える
@@ -940,7 +942,7 @@ class BaseLayer(Function):
                 )
 
     def __init__(self, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         print('Initialize', self.__class__.__name__, self.config)
         self.matmul       = kwargs.pop('matmul',          False) # MatMulLinearを使う 
         self.bias         = kwargs.get('bias',             True) # dot_linearのbias有無
@@ -1052,7 +1054,7 @@ class BaseLayer(Function):
           f"x.shape={self.original_x_shape} bad. May need to set 'full_connection=True'.")
             
 
-    def __forward__(self, x, residual=None, **kwargs):
+    def forward(self, x, residual=None, **kwargs):
         # 残差接続の有無と入力の対応チャック
         if self.use_residual:
             if residual is None:
@@ -1072,7 +1074,7 @@ class BaseLayer(Function):
         return y    
             
 
-    def __backward__(self, grad_y, flush=True, **kwargs):
+    def backward(self, grad_y, flush=True, **kwargs):
         if self.did_reshape_y: 
             m, n = self.config
             grad_y = grad_y.reshape(-1, n)
@@ -1093,10 +1095,13 @@ class BaseLayer(Function):
 
     def get_parameter_size(self):    
         raise Exception('Invalid configuration')
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
     
-class PrePhase(Function):
+class PrePhase:
     def __init__(self, layer=None, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         #print(self.__class__.__name__, 'layer =', layer, 'kwargs =', kwargs)
         self.layer      = layer
         batchnorm       = kwargs.pop('batchnorm',  False) # バッチ正規化の適用有無
@@ -1136,14 +1141,14 @@ class PrePhase(Function):
         self.activator = cf.eval_in_module(activate, Activators, **kwargs) \
                          if activate is not None else None
         
-    def __forward__(self, x, **kwargs):
+    def forward(self, x, **kwargs):
         if self.Norm:
             x = self.Norm.forward(x, train=kwargs.get('train', False))      # バッチor層ノーマライゼーション
         if self.activator:
             x = self.activator.forward(x)
         return x
         
-    def __backward__(self, grad_x, flush=True, **kwargs):
+    def backward(self, grad_x, flush=True, **kwargs):
         if self.activator:
             grad_x = self.activator.backward(grad_x)
         if self.Norm:
@@ -1154,9 +1159,12 @@ class PrePhase(Function):
         if self.Norm:
             self.Norm.update(eta=eta, **kwargs)
 
-class PostPhase(Function):  
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+class PostPhase:  
     def __init__(self, layer=None, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         #print(self.__class__.__name__, 'layer =', layer, 'kwargs =', kwargs)
         activate          = kwargs.pop('activate',    None) # Post-activation
         dropout           = kwargs.pop('dropout',    False) # ドロップアウト可否(forwardで指定)
@@ -1201,7 +1209,7 @@ class PostPhase(Function):
         if self.Norm:
             self.Norm.update(eta=eta, **kwargs)
         
-    def __forward__(self, y, residual=None, **kwargs):
+    def forward(self, y, residual=None, **kwargs):
         if self.Norm:
             y = self.Norm.forward(y, train=kwargs.get('train', False))   # バッチor層ノーマライゼーション
 
@@ -1215,7 +1223,7 @@ class PostPhase(Function):
             y = self.DO.forward(y, dropout=kwargs.get('dropout', 0.0)) # ドロップアウト
         return y    
         
-    def __backward__(self, grad_y, flush=True, **kwargs):
+    def backward(self, grad_y, flush=True, **kwargs):
         if self.DO:
             grad_y = self.DO.backward(grad_y)       # ドロップアウト
         if self.activator:    
@@ -1226,6 +1234,9 @@ class PostPhase(Function):
         if self.Norm:
             grad_y = self.Norm.backward(grad_y, flush=flush) # バッチor層ノーマライゼーション
         return grad_y, grad_r
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
 #### 基本的な Neuron層 ##############################################
 # m:上流のニューロン数、n:自身のニューロン数、activate:活性化関数、optimize:最適化、
@@ -1909,12 +1920,12 @@ class Col2im:
 
 
 ### プーリング層 ####################################################
-class Pooling1dLayer(Function):  
+class Pooling1dLayer:  
     # B:バッチサイズ, C:入力チャンネル数, Iw:入力幅
     # pool:プーリング領域のサイズ, pad:パディング幅
     # C:出力チャンネル数, Ow:出力幅
     def __init__(self, *configuration, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         C, Iw, pool, pad, method, Ow = None, None, 2, 0, None, None
         if len(configuration) == 5:
             C, Iw, pool, pad, method = configuration
@@ -1948,7 +1959,7 @@ class Pooling1dLayer(Function):
         self.unpooling = UnPooling1d(pool, self.method)
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
             
-    def __forward__(self, x, **kwargs):
+    def forward(self, x, **kwargs):
         self.x = x
         if None in self.config:
             #print(self.__class__.__name__, 'input.shape', x.shape)
@@ -1964,7 +1975,7 @@ class Pooling1dLayer(Function):
             y = self.DO.forward(y, dropout=kwargs.pop('dropout', 0.0))  # 形状は(B,C,Oh,Ow)
         return y
 
-    def __backward__(self, grad_y):
+    def backward(self, grad_y):
         C, Iw, pool, pad, Ow = self.config  
         B = grad_y.size // (C*Ow)              # B = grad_y.shape[0] = len(grad_y)
         grad_y = grad_y.reshape(B, C, Ow)      #ドロップアウトへの入力形状は順伝播時と同じ
@@ -1976,13 +1987,16 @@ class Pooling1dLayer(Function):
         grad_x = grad_x.reshape(self.x.shape)
         return grad_x
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 ### 逆プーリング層 ####################################################
-class UnPooling1dLayer(Function):  
+class UnPooling1dLayer:  
     # B:バッチサイズ, C:入力チャンネル数, Iw:入力幅
     # pool:プーリング領域のサイズ, pad:パディング幅
     # C:出力チャンネル数, Ow:出力幅
     def __init__(self, *configuration, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         C, Iw, pool, pad, method, Ow = None, None, 2, 0, None, None
         if len(configuration) == 5:
             C, Iw, pool, pad, method = configuration
@@ -2016,7 +2030,7 @@ class UnPooling1dLayer(Function):
         self.pooling = Pooling1d(pool, Iw, self.method)
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
             
-    def __forward__(self, x, *, max_index=None, **kwargs):
+    def forward(self, x, *, max_index=None, **kwargs):
         self.x = x
         if None in self.config:
             #print(self.__class__.__name__, 'input.shape', x.shape)
@@ -2032,7 +2046,7 @@ class UnPooling1dLayer(Function):
             y = self.DO.forward(y, dropout=kwargs.pop('dropout', 0.0))  # 形状は(B,C,Oh,Ow)
         return y
 
-    def __backward__(self, grad_y):
+    def backward(self, grad_y):
         C, Iw, pool, pad, Ow = self.config     # パラメタ
         B = grad_y.size // (C*Ow)              # B = grad_y.shape[0] = len(grad_y)
         grad_y = grad_y.reshape(B, C, Ow)      # ドロップアウトへの入力形状は順伝播時と同じ
@@ -2044,6 +2058,9 @@ class UnPooling1dLayer(Function):
         grad_x, _ = self.pooling(grad_y)
         grad_x = grad_x.reshape(self.x.shape)
         return grad_x
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
 class Pooling1d:  
     def __init__(self, pool, Ow, method):
@@ -2084,13 +2101,13 @@ class UnPooling1d:
 
 
 ### プーリング層 ####################################################
-class Pooling2dLayer(Function):
+class Pooling2dLayer:
     """ 二次元プーリング層 """
     # B:バッチサイズ, C:入力チャンネル数, Ih:入力画像高さ, Iw:入力画像幅
     # pool:プーリング領域のサイズ, pad:パディング幅
     # C:出力チャンネル数, Oh:出力高さ, Ow:出力幅
     def __init__(self, *configuration, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         C, image_size, pool, pad, method, Oh, Ow = None, None, 2, 0, None, None, None
         if len(configuration) == 5:
             C, image_size, pool, pad, method = configuration
@@ -2134,7 +2151,7 @@ class Pooling2dLayer(Function):
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
       
             
-    def __forward__(self, x, **kwargs):
+    def forward(self, x, **kwargs):
         self.x = x
         if None in self.config:
             #print(self.__class__.__name__, 'input.shape', x.shape)
@@ -2151,7 +2168,7 @@ class Pooling2dLayer(Function):
             y = self.DO.forward(y, dropout=kwargs.pop('dropout', 0.0))  # 形状は(B,C,Oh,Ow)
         return y
 
-    def __backward__(self, grad_y):
+    def backward(self, grad_y):
         C, Ih, Iw, pool_h, pool_w, pad, Oh, Ow = self.config   # パラメタ
         B = grad_y.size // (C*Oh*Ow)           # B = grad_y.shape[0] = len(grad_y)
         grad_y = grad_y.reshape(B, C, Oh, Ow)  # ドロップアウトへの入力形状は順伝播時と同じ
@@ -2163,16 +2180,19 @@ class Pooling2dLayer(Function):
         grad_x = grad_x.reshape(self.x.shape)
         return grad_x
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 class PoolingLayer(Pooling2dLayer):
     pass
 
 ### 逆プーリング層 ####################################################
-class UnPooling2dLayer(Function):  
+class UnPooling2dLayer:  
     # B:バッチサイズ, C:入力チャンネル数, Ih:入力画像高さ, Iw:入力画像幅
     # pool:プーリング領域のサイズ, pad:パディング幅
     # C:出力チャンネル数, Oh:出力高さ, Ow:出力幅
     def __init__(self, *configuration, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         C, image_size, pool, pad, method, Oh, Ow = None, None, 2, 0, None, None, None
         if len(configuration) == 5:
             C, image_size, pool, pad, method = configuration
@@ -2216,7 +2236,7 @@ class UnPooling2dLayer(Function):
         self.pooling = Pooling2d(pool_h, pool_w, Ih, Iw, self.method)
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
             
-    def __forward__(self, x, *, max_index=None, **kwargs):
+    def forward(self, x, *, max_index=None, **kwargs):
         self.x = x
         if None in self.config:
             #print(self.__class__.__name__, 'input.shape', x.shape)
@@ -2232,7 +2252,7 @@ class UnPooling2dLayer(Function):
             y = self.DO.forward(y, dropout=kwargs.pop('dropout', 0.0))  # 形状は(B,C,Oh,Ow)
         return y
 
-    def __backward__(self, grad_y):
+    def backward(self, grad_y):
         C, Ih, Iw, pool_h, pool_w, pad, Oh, Ow = self.config   # パラメタ
         B = grad_y.size // (C*Oh*Ow)           # B = grad_y.shape[0] = len(grad_y)
         grad_y = grad_y.reshape(B, C, Oh, Ow)  # ドロップアウトへの入力形状は順伝播時と同じ
@@ -2245,6 +2265,9 @@ class UnPooling2dLayer(Function):
         grad_x, _ = self.pooling(grad_y)
         grad_x = grad_x.reshape(self.x.shape)
         return grad_x
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
 class UnPoolingLayer(UnPooling2dLayer):
     pass
@@ -2292,21 +2315,21 @@ class UnPooling2d:
         return y
 
 ### globalAveragePooling層 ####################################################
-class GlobalAveragePooling(Function):
+class GlobalAveragePooling:
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.config = None
         print('Initialize', self.__class__.__name__)
         self.DO = Dropout() if kwargs.pop('dropout', False) else None
 
-    def __forward__(self, x, **kwargs):
+    def forward(self, x, **kwargs):
         self.x = x
         y = np.mean(x, axis=(2, 3))
         if self.DO:
             y = self.DO.forward(y, dropout=kwargs.pop('dropout', 0.0))       
         return y
         
-    def __backward__(self, grad_y):
+    def backward(self, grad_y):
         x = self.x
         B, C, Ih, Iw = x.shape
         if self.DO:
@@ -2315,13 +2338,16 @@ class GlobalAveragePooling(Function):
         grad_x = np.broadcast_to(grad_x.reshape(B, C, 1, 1), (B, C, Ih, Iw))
         return grad_x
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 ### 2次元補完層 ############################################################
-class Interpolate2d(Function):
+class Interpolate2d:
     """ 統合インターフェース """
 
     def __init__(self, scale_factor=None, size=None,
                  mode="nearest", align="legacy"):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
 
         if scale_factor is None and size is None:
             raise ValueError(
@@ -2398,19 +2424,22 @@ class Interpolate2d(Function):
             self.impl = Interpolate2dGeneral(self.config)
         print(self.impl.__class__.__name__, self.config)
 
-    def __forward__(self, x):
+    def forward(self, x):
         if None in self.config:
             #print(self.__class__.__name__, 'input.shape', x.shape)
             self.fix_configuration(x.shape)
         y = self.impl.forward(x)
         return y
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         return self.impl.backward(gy)
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 class Interpolate2dLayer(Interpolate2d):
-    def __forward__(self, x, *args, **kwargs):
-        return super().__forward__(x)
+    def forward(self, x, *args, **kwargs):
+        return super().forward(x)
     
 
 class Interpolate2dNearestSimple:
@@ -2704,7 +2733,7 @@ class Interpolate2dGeneral_bkup:
 class Interpolate2dNearest(Interpolate2d):
     """ 最近傍アップサンプリング別ルート実装 """
 
-    def __forward__(self, x):
+    def forward(self, x):
         self.x = x
         if None in self.config:
             #print(self.__class__.__name__, 'input.shape', x.shape)
@@ -2732,7 +2761,7 @@ class Interpolate2dNearest(Interpolate2d):
 
         return y
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         x = self.x
         B = x.shape[0]
         prefix = x.shape[1:-2] # バッチ軸 B と末尾の空間軸 (H, W) の間にある軸
@@ -2807,7 +2836,7 @@ class MaskedExpansionLayer(BaseLayer):
         B = x.size // (C*Ih*Iw)             # B = x.shape[0] = len(x)
         w, b, gamma = self.parameters()     # w.shape=(M,C*Fh*Fw)
         z = np.tile(x.reshape(B*C*Ih*Iw,1), (1, M)) # 同じ要素をフィルタ数分繰返す(B*C*Ih*Iw,M)
-        y = self.dot_linear(z, w, b, gamma) # (B*C*Ih*Iw, Fh*Fw)
+        y = self.dot_linear.forward(z, w, b, gamma) # (B*C*Ih*Iw, Fh*Fw)
         y = y.reshape(B,C,Ih,Iw,Fh,Fw).transpose(0,1,2,4,3,5).reshape(B,C,Oh,Ow)
         return y
     
@@ -2824,13 +2853,13 @@ class MaskedExpansionLayer(BaseLayer):
 
 # -- 潜在変数をサンプリングする層 -- 20240701
 # -- 潜在変数をサンプリングする層 -- 20240701
-class LatentSampling(Function):
+class LatentSampling:
     def __init__(self, rate=1.0, kld=None, mil=None,
                  axis=-1,          # mu, log_var の分割軸
                  vectorize=True,   # Trueなら入力を(B, -1)に潰して扱う
                  mode='sum', free_bits=None,
                  **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         print('Initialize', self.__class__.__name__)
 
         self.sampling = MuVarSampling()
@@ -2852,7 +2881,7 @@ class LatentSampling(Function):
         else:
             self.mil = None
 
-    def __forward__(self, x, *, epsilon=None):
+    def forward(self, x, *, epsilon=None):
         # backwardで元形状に戻すため保存
         self.original_shape = x.shape
 
@@ -2896,7 +2925,7 @@ class LatentSampling(Function):
 
         return z, kll, mi
 
-    def __backward__(self, gz, gkll=1, gmi=1):
+    def backward(self, gz, gkll=1, gmi=1):
         gmu, glog_var = 0, 0
 
         if self.mil:
@@ -2923,14 +2952,17 @@ class LatentSampling(Function):
 
         return gx
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
 
-class LatentSampling_bkup(Function):
+
+class LatentSampling_bkup:
     def __init__(self, rate=1.0, kld=None, mil=None,
                  axis=-1, # mu,log_varの分割軸
                  mode='sum', free_bits=None, # KLDのモード
                  **kwargs):# kwargsは他の層に対する指定を無視するために必要
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         print('Initialize', self.__class__.__name__)
         self.sampling = MuVarSampling()             # サンプリングの関数
         self.rate = rate                            # サンプリングの広がり
@@ -2948,7 +2980,7 @@ class LatentSampling_bkup(Function):
         else:
             self.mil = None
         
-    def __forward__(self, x, *, epsilon=None):
+    def forward(self, x, *, epsilon=None):
         # 指定軸を mu/log_var に2分割
         size = x.shape[self.axis]
         if size % 2 != 0:
@@ -2976,7 +3008,7 @@ class LatentSampling_bkup(Function):
             mi = 0
         return z, kll, mi
     
-    def __backward__(self, gz, gkll=1, gmi=1):
+    def backward(self, gz, gkll=1, gmi=1):
         gmu, glog_var = 0, 0
 
         if self.mil:
@@ -2998,6 +3030,9 @@ class LatentSampling_bkup(Function):
         gx = np.concatenate((gmu, glog_var), axis=self.axis)
 
         return gx
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
     
 # -- 潜在変数をサンプリングする層 -- 2023.07.17
 class LatentSamplingZ:
@@ -3024,9 +3059,9 @@ class LatentSamplingZ:
         glog_var = glog_var1 + glog_var2
         return gmu, glog_var
 
-class MuVarSampling(Function):
+class MuVarSampling:
     """ muとlog_varによるReparameterize """
-    def __forward__(self, mu, log_var, *, epsilon=None, rate=1.0):
+    def forward(self, mu, log_var, *, epsilon=None, rate=1.0):
         self.mu, self.log_var = mu, log_var
         if epsilon is None:
             epsilon = (rate * np.random.randn(*log_var.shape)).astype(Config.dtype)
@@ -3034,21 +3069,24 @@ class MuVarSampling(Function):
         z = mu + self.epsilon * np.exp(log_var/2)
         return z
 
-    def __backward__(self, gz=1):
+    def backward(self, gz=1):
         mu, log_var = self.mu, self.log_var
         epsilon = self.epsilon # 順伝播から引き継ぐ 
         gmu = np.broadcast_to(gz, mu.shape) 
         glog_var = 0.5 * gz * epsilon * np.exp(log_var/2)
         return gmu, glog_var
 
-class MuVarSampling2(Function):
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+class MuVarSampling2:
     """ mu, log_var, epsilonのすべてが位置変数のサンプリング """
-    def __forward__(self, mu, log_var, epsilon):
+    def forward(self, mu, log_var, epsilon):
         self.mu, self.log_var, self.epsilon = mu, log_var, epsilon
         z = mu + epsilon * np.exp(log_var/2)
         return z
 
-    def __backward__(self, gz=1):
+    def backward(self, gz=1):
         mu, log_var, epsilon = self.mu, self.log_var, self.epsilon
         gmu = np.broadcast_to(gz, mu.shape) 
         gepsilon = gz * np.exp(log_var/2)
@@ -3056,7 +3094,10 @@ class MuVarSampling2(Function):
         glog_var = 0.5 * gepsilon * epsilon
         return gmu, glog_var, gepsilon
 
-class KullbackLeiblerDivergenceNormal(Function):
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+class KullbackLeiblerDivergenceNormal:
     """
     標準正規分布 N(0, I) に対する N(mu, sigma^2) のKLD
 
@@ -3073,11 +3114,11 @@ class KullbackLeiblerDivergenceNormal(Function):
     """
 
     def __init__(self, mode='sum', free_bits=None):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.mode = mode
         self.free_bits = free_bits
 
-    def __forward__(self, mu, log_var):
+    def forward(self, mu, log_var):
         self.mu, self.log_var = mu, log_var
         # element-wise KLD
         kld_elem = -0.5 * (1 + log_var - mu**2 - np.exp(log_var))
@@ -3122,7 +3163,7 @@ class KullbackLeiblerDivergenceNormal(Function):
         else:
             raise ValueError(f"Unknown KLD mode: {self.mode}")
 
-    def __backward__(self, gkll=1):
+    def backward(self, gkll=1):
         mu, log_var = self.mu, self.log_var
 
         # element-wise derivative
@@ -3163,27 +3204,30 @@ class KullbackLeiblerDivergenceNormal(Function):
         else:
             raise ValueError(f"Unknown KLD mode: {self.mode}")
 
-class KullbackLeiblerDivergenceNormalBasic(Function):
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+class KullbackLeiblerDivergenceNormalBasic:
     """ 標準正規分布に対する任意の正規分布のKLDの解析解 """
-    def __forward__(self, mu, log_var):
+    def forward(self, mu, log_var):
         self.mu, self.log_var = mu, log_var
         kll = -0.5 * np.sum(1 + log_var - mu**2 - np.exp(log_var))
         return kll/len(mu)
 
-    def __backward__(self, gkll=1):
+    def backward(self, gkll=1):
         mu, log_var = self.mu, self.log_var
         gmu = gkll * mu
         glog_var = gkll * (-0.5) * (1 - np.exp(log_var))
         return gmu/len(mu), glog_var/len(log_var)
 
-class KullbackLeiblerDivergenceNormal2(CompositFunction):
-    """ 標準正規分布に対する任意の正規分布のKLDの解析解 """
-    def _forward(self, mu, log_var):
-        kll = -0.5 * F.sum(1 + log_var - mu**2 - F.exp(log_var))
-        return kll / len(mu)
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
-class MutualInformationLoss(Function):
-    def __forward__(self, z, mu, log_var):
+class KullbackLeiblerDivergenceNormal2(KullbackLeiblerDivergenceNormalBasic):
+    pass
+
+class MutualInformationLoss:
+    def forward(self, z, mu, log_var):
         self.z, self.mu, self.log_var = z, mu, log_var
         log_qz_cond_x = self.log_normal_density(z, mu, log_var)
         log_pz = self.log_standard_normal(z)
@@ -3199,7 +3243,7 @@ class MutualInformationLoss(Function):
         log_density = -0.5 * z ** 2 - 0.5 * F.log(2 * np.pi)
         return np.sum(log_density, axis=-1)
 
-    def __backward__(self, gmil=1):
+    def backward(self, gmil=1):
         z, mu, log_var = self.z, self.mu, self.log_var
         var = np.exp(log_var)
         dz = gmil * (-(z - mu) / var + z)
@@ -3207,21 +3251,11 @@ class MutualInformationLoss(Function):
         dlog_var = gmil * 0.5 * ((z - mu)**2 / var - 1)
         return dz/len(z), dmu/len(mu), dlog_var/len(log_var)
 
-class MutualInformationLoss2(CompositFunction):
-    def _forward(self, z, mu, log_var):
-        log_qz_cond_x = self.log_normal_density(z, mu, log_var)
-        log_pz = self.log_standard_normal(z)
-        mi_loss = F.mean(log_qz_cond_x - log_pz, axis=-1)
-        return mi_loss
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
-    def log_normal_density(self, z, mu, log_var):
-        normalization = -0.5 * (F.log(2 * np.pi) + log_var)
-        log_density = normalization - 0.5 * ((z - mu) ** 2 / F.exp(log_var))
-        return F.sum(log_density, axis=-1)
-
-    def log_standard_normal(self, z):
-        log_density = -0.5 * z ** 2 - 0.5 * F.log(2 * np.pi)
-        return F.sum(log_density, axis=-1)
+class MutualInformationLoss2(MutualInformationLoss):
+    pass
 
 
 # -- 潜在変数をサンプリングする層 仮版
@@ -3239,8 +3273,8 @@ class LatentLayer:
     def forward(self, x, **kwargs):
         self.x = x
         epsilon = kwargs.pop('epsilon', None)
-        y = self.proj(x, **kwargs) # 2*n
-        z = self.sampling(y, epsilon=epsilon)
+        y = self.proj.forward(x, **kwargs) # 2*n
+        z = self.sampling.forward(y, epsilon=epsilon)
         return z # (z, kll, mil)の場合もある
        
     def backward(self, gz=1, gkll=1, gmi=1, flush=True):
@@ -3341,7 +3375,7 @@ class WeightsAndBiasesForRNN:
         self.grad_v = np.zeros_like(self.v, dtype=Config.dtype)
         self.grad_b = np.zeros_like(self.b, dtype=Config.dtype)
         
-class RnnBaseLayer(Function):
+class RnnBaseLayer:
     """
     Layerは時系列の展開を担う．重みやバイアスはWeightsAndBiasesForRNNに委託
     時系列の展開に際して機能cellをインスタンス化してLayer内に蓄積する
@@ -3352,7 +3386,7 @@ class RnnBaseLayer(Function):
 
     """
     def __init__(self, *configuration, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.cell = None
         stateful = False
         if len(configuration) == 3:
@@ -3408,7 +3442,7 @@ class RnnBaseLayer(Function):
     def update(self, eta=0.001, **kwargs):
         self.parameters.update(eta=eta, **kwargs)
 
-    def __forward__(self, x, r0=None, c0=None, *, mask=None, CPT=None, dropout=0.0):
+    def forward(self, x, r0=None, c0=None, *, mask=None, CPT=None, dropout=0.0):
         """
         順伝播で一時刻に一つcellのインスタンスを生成しlayerを形成する
         順伝播の際、入出力や内部状態はcellと一体で時刻毎にlayerに記憶される
@@ -3484,7 +3518,7 @@ class RnnBaseLayer(Function):
         # 出力はドロップアウト対象で隠れ状態は非対象
         return y
 
-    def __backward__(self, grad_y, flush=True): # grad_yは下流から受け取る勾配
+    def backward(self, grad_y, flush=True): # grad_yは下流から受け取る勾配
         """
         順伝播の際にlayerに時刻毎のcellと変数が保存されているから、
         それを順伝播とは逆順に呼出して順伝播に準じた手順で逆伝播を行う
@@ -3574,6 +3608,9 @@ class RnnBaseLayer(Function):
 
     def init_parameter(self):    
         raise Exception('Invalid configuration')
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
 #### 時系列データをまとめて処理するN層(Truncated BPTT方式) ##################
 """
@@ -3823,9 +3860,9 @@ class ParametersForEmbedding:
             
 #### 時系列データをまとめて処理する Embedding層 #######################
 # m:vocab_size(語彙数)、n:wordvec_size(語ベクトル長)
-class Embedding(Function):
+class Embedding:
     def __init__(self, *configuration, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         if len(configuration) == 2:
             m, n = configuration
         if len(configuration) == 1:
@@ -3846,7 +3883,7 @@ class Embedding(Function):
     def accommodate(self):
         self.parameters.accommodate()
         
-    def __forward__(self, x, *, mask=None, dropout=0.0, **kwargs):
+    def forward(self, x, *, mask=None, dropout=0.0, **kwargs):
         """
         入力 x は w のどの行を抽出するかを示し
         yはxの指すwの行、xの形状(B,T)に対し、yの形状は(B, T, n)
@@ -3867,13 +3904,16 @@ class Embedding(Function):
         raise ValueError(f"Mask shape {mask.shape} does not match input shape {x.shape}" \
                            + self.__class__.__name__)
 
-    def __backward__(self, gy, flush=True):
+    def backward(self, gy, flush=True):
         x = self.x
         gx = gy if self.mask is None else gy * self.mask
         self.parameters.set_gradient(x, gx, flush=flush)
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
             
 
-class LowRankEmbedding(Function):    
+class LowRankEmbedding:    
     """
     埋込み行列を2つの行列に分解して表すEmbedding
 
@@ -3881,7 +3921,7 @@ class LowRankEmbedding(Function):
 
     """ 
     def __init__(self, vocab_size, dimension, rank, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         if any(type(v) is not int or v <= 0 for v in (vocab_size, dimension, rank)):
             raise ValueError('vocab_size, dimension and rank must be positive integers.')
         self.config = (vocab_size, dimension, rank)
@@ -3891,12 +3931,12 @@ class LowRankEmbedding(Function):
         kw.update(matmul=True, bias=False, scale=False)
         self.project = LinearLayer(rank, dimension, **kw)
 
-    def __forward__(self, x, *, mask=None, dropout=0.0, **kwargs):
+    def forward(self, x, *, mask=None, dropout=0.0, **kwargs):
         y = self.embed.forward(x, mask=mask, dropout=dropout, **kwargs)
         y = self.project.forward(y)
         return y
 
-    def __backward__(self, gy, flush=True):
+    def backward(self, gy, flush=True):
         gx = self.project.backward(gy, flush=flush)
         self.embed.backward(gx, flush=flush)
 
@@ -3907,6 +3947,9 @@ class LowRankEmbedding(Function):
     def accommodate(self):
         self.embed.config = (self.config[0], self.config[2]) # config変更をembedに反映
         self.embed.accommodate()
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
 
         
@@ -3922,9 +3965,9 @@ class PositionalEmbedding:
         
     def forward(self, x, offset=0):
         """ 順伝播：positionはblock_sizeの範囲のoffsetから始まる値でxと同形状 """
-        token_vector = self.token_embedding(x)
+        token_vector = self.token_embedding.forward(x)
         position = (np.arange(x.shape[-1]).reshape(1, -1) + offset) % self.block_size
-        position_vector = self.position_embedding(np.broadcast_to(position, x.shape))
+        position_vector = self.position_embedding.forward(np.broadcast_to(position, x.shape))
         y = token_vector + position_vector
                                   # 出力をインプレース更新で作るとbacktrace失敗0250316AI
         if self.noise > 0:
@@ -3990,10 +4033,10 @@ class PositionalEmbedding2: # 逆伝播が書けない
         self.block_size = block_size
         
     def forward(self, x):
-        token_vactor = self.token_embedding(x)
+        token_vactor = self.token_embedding.forward(x)
         position = np.arange(x.shape[-1]) % self.block_size
                                                 # 位置インデクスのブロック長の範囲の値
-        position_vector = self.position_embedding(position)
+        position_vector = self.position_embedding.forward(position)
         y = token_vactor + position_vector
         return y
 
@@ -4010,13 +4053,13 @@ class PositionalEmbedding_bkup: # broadcast_toはおかしいが、取りあえ�
         self.broadcast_to = None # forwardで形状が決まってから設定
         
     def forward(self, x):
-        tok_emb = self.token_embedding(x)
+        tok_emb = self.token_embedding.forward(x)
         position = np.arange(x.shape[-1]) % self.block_size
                                        # 位置インデクスのブロック長の範囲の値
-        pos_emb = self.position_embedding(position)
+        pos_emb = self.position_embedding.forward(position)
         #print('###debug', self.__class__.__name__, x.shape,tok_emb.shape,pos_emb.shape)
         self.broadcast_to = F.BroadcastTo(tok_emb.shape)     # バッチ軸を拡張
-        pos_emb = self.broadcast_to(pos_emb)
+        pos_emb = self.broadcast_to.forward(pos_emb)
         #print('###', pos_emb.shape)
         y = tok_emb + pos_emb
         self.y = y
@@ -4060,52 +4103,52 @@ class PatchEmbedding(Conv2dLayer):
         grad_x = super()._backward(grad_y, flush=flush)
         return grad_x
 
-class PatchEmbeddingSimple(Function):
+class PatchEmbeddingSimple:
     def __init__(self, dimensionality=128, patch_size=2, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.patch_size = patch_size
         self.linear = LinearLayer(dimensionality, matmul=True, **kwargs)
        
-    def __forward__(self, x):
+    def forward(self, x):
         self.x = x
         B, C, Ih, Iw = x.shape
         p = self.patch_size
 
         # パッチ分割 (B,C,Ih,Iw) -> (B,-1,C*P*P)
-        x = snp.reshape(x, (B, C, Ih//p, p, Iw//p, p))
-        x = snp.transpose(x, (0, 1, 2, 4, 3, 5))
-        x = snp.reshape(x, (B, C, -1, p, p))
-        x = snp.transpose(x, (0, 2, 1, 3, 4))
-        x = snp.reshape(x, (B, -1, C * p * p))
+        x = np.reshape(x, (B, C, Ih//p, p, Iw//p, p))
+        x = np.transpose(x, (0, 1, 2, 4, 3, 5))
+        x = np.reshape(x, (B, C, -1, p, p))
+        x = np.transpose(x, (0, 2, 1, 3, 4))
+        x = np.reshape(x, (B, -1, C * p * p))
 
         # 埋め込み
-        y = self.linear(x)
+        y = self.linear.forward(x)
         return y
 
     def __call__(self, *args, **kwargs):
         return self.forward(*args, **kwargs)
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         x = self.x
         B, C, Ih, Iw = x.shape
         p = self.patch_size
         
         gx = self.linear.backward(gy)
 
-        gx = snp.reshape(gx, (B, -1, C, p, p))
-        gx = snp.transpose(gx, (0, 2, 1, 3, 4))
-        gx = snp.reshape(gx, (B, C, Ih//p, Iw//p, p, p))
-        gx = snp.transpose(gx, (0, 1, 2, 4, 3, 5))
-        gx = snp.reshape(gx, (B, C, Ih, Iw))
+        gx = np.reshape(gx, (B, -1, C, p, p))
+        gx = np.transpose(gx, (0, 2, 1, 3, 4))
+        gx = np.reshape(gx, (B, C, Ih//p, Iw//p, p, p))
+        gx = np.transpose(gx, (0, 1, 2, 4, 3, 5))
+        gx = np.reshape(gx, (B, C, Ih, Iw))
 
         return gx
 
     def update(self, eta=0.001, **kwargs):
         self.linear.update(eta=eta, **kwargs)
 
-class Unpatchfy(Function):
+class Unpatchfy:
     def __init__(self, img_size=None, patch_size=2, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.config = img_size, patch_size
         # linearのconfigは遅延設定だが、img_sizeとpatch_sizeを与えれば決まる        
         self.linear = LinearLayer(None, matmul=True, **kwargs)
@@ -4120,7 +4163,7 @@ class Unpatchfy(Function):
         self.linear.config = shape[-1], out_dim
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
 
-    def __forward__(self, x, **kwargs):
+    def forward(self, x, **kwargs):
         self.x = x
         if None in self.linear.config: # linearの設定を確認
             self.fix_configuration(x.shape)
@@ -4132,30 +4175,30 @@ class Unpatchfy(Function):
         if (Ih/P)*(Iw/P)!=T:
             raise ValueError(f'Either input shape {x.shape} or config {self.config} is bad.')
 
-        y = self.linear(x, **kwargs)        # (B,T,H) → (B,T,D) 
+        y = self.linear.forward(x, **kwargs)        # (B,T,H) → (B,T,D) 
 
         _, _, D = y.shape
         if C*P*P!=D: 
             raise ValueError(f'Either config {self.linear.config} or output shape {self.img_size} is bad.')
 
-        y = snp.reshape(y, (B, T, C, P, P))        # (B,T,D) → (B,T,C,P,P)
-        y = snp.reshape(y, (B, m, n, C, P, P))     # (B,T,C,P,P) → (B,m,n,C,P,P)
-        y = snp.transpose(y, (0, 3, 1, 4, 2, 5))   # (B,m,n,C,P,P) → (B,C,m,P,n,P)
-        y = snp.reshape(y, (B, C, Ih, Iw))         # (B,C,m,P,n,P) → (B,C,Ih,Iw)
+        y = np.reshape(y, (B, T, C, P, P))        # (B,T,D) → (B,T,C,P,P)
+        y = np.reshape(y, (B, m, n, C, P, P))     # (B,T,C,P,P) → (B,m,n,C,P,P)
+        y = np.transpose(y, (0, 3, 1, 4, 2, 5))   # (B,m,n,C,P,P) → (B,C,m,P,n,P)
+        y = np.reshape(y, (B, C, Ih, Iw))         # (B,C,m,P,n,P) → (B,C,Ih,Iw)
 
         return y
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         x = self.x
         B, T, H = x.shape
         P = self.config[1]         # patch_size
         C, Ih, Iw = self.config[0] # img_size
         m, n = Ih//P, Iw//P
 
-        gx = snp.reshape(gy, (B, C, m, P, n, P))   # (B,C,Ih,Iw) → (B,C,m,P,n,P)
-        gx = snp.transpose(gx, (0, 2, 4, 1, 3, 5)) # (B,C,m,P,n,P) → (B,m,n,C,P,P)
-        gx = snp.reshape(gx, (B, T, C, P, P))      # (B,m,n,C,P,P) → (B,T,C,P,P) ここで T=m*n
-        gx = snp.reshape(gx, (B, T, C*P*P))        # (B,T,C,P,P) → (B,T,D)  ここで D=C*P*P
+        gx = np.reshape(gy, (B, C, m, P, n, P))   # (B,C,Ih,Iw) → (B,C,m,P,n,P)
+        gx = np.transpose(gx, (0, 2, 4, 1, 3, 5)) # (B,C,m,P,n,P) → (B,m,n,C,P,P)
+        gx = np.reshape(gx, (B, T, C, P, P))      # (B,m,n,C,P,P) → (B,T,C,P,P) ここで T=m*n
+        gx = np.reshape(gx, (B, T, C*P*P))        # (B,T,C,P,P) → (B,T,D)  ここで D=C*P*P
 
         gx = self.linear.backward(gx)       # (B,T,D) → (B,T,H)
 
@@ -4164,13 +4207,16 @@ class Unpatchfy(Function):
     def update(self, eta=0.001, **kwargs):
         self.linear.update(eta=eta, **kwargs)
 
-class RotaryTransform(Function):
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+class RotaryTransform:
     def __init__(self, cos, sin):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.cos = cos
         self.sin = sin
         
-    def __forward__(self, x):
+    def forward(self, x):
         cos = self.cos
         sin = self.sin
         x0 = x[..., 0::2]
@@ -4180,7 +4226,7 @@ class RotaryTransform(Function):
         y[..., 1::2] = x0 * sin + x1 * cos
         return y
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         cos = self.cos
         sin = self.sin
         gy0 = gy[..., 0::2]
@@ -4190,13 +4236,16 @@ class RotaryTransform(Function):
         gx[..., 1::2] = -gy0 * sin + gy1 * cos
         return gx
 
-class RotaryTransformHalf(Function):
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+class RotaryTransformHalf:
     def __init__(self, cos, sin):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.cos = cos
         self.sin = sin
 
-    def __forward__(self, x):
+    def forward(self, x):
         cos = self.cos
         sin = self.sin
         d = x.shape[-1] // 2
@@ -4207,7 +4256,7 @@ class RotaryTransformHalf(Function):
         y[..., d:] = x0 * sin + x1 * cos
         return y
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         cos = self.cos
         sin = self.sin
         d = gy.shape[-1] // 2
@@ -4217,8 +4266,11 @@ class RotaryTransformHalf(Function):
         gx[..., :d] =  gy0 * cos + gy1 * sin
         gx[..., d:] = -gy0 * sin + gy1 * cos
         return gx
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
     
-class RoPE(Function):
+class RoPE:
     """
     Rotary Positional Embedding
 
@@ -4230,7 +4282,7 @@ class RoPE(Function):
     """
 
     def __init__(self, base=10000.0, mode='interleaved'):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.base = base
         self.inv_freq = None # 周期
         self.cos_sin = None
@@ -4251,7 +4303,7 @@ class RoPE(Function):
 
         # float16の場合は回転係数の生成をfloat32で行う。
         # baseのオーバーフローと回転角の精度低下を防止する。
-        dtype = 'float32' if x.dtype == np.dtype('float16') else x.dtype
+        dtype = 'float32' if x.dtype.name in ('float16', 'bfloat16') else x.dtype
 
         if self.inv_freq is None:
             if H % 2 != 0:
@@ -4273,7 +4325,7 @@ class RoPE(Function):
         sin = sin.reshape(shape)
         return cos, sin
 
-    def __forward__(self, q, k, offset=0):
+    def forward(self, q, k, offset=0):
         cos_q, sin_q = self.get_cos_sin(q, offset)
         cos_k, sin_k = self.get_cos_sin(k, offset)
         self.rotateq = self.RT(cos_q, sin_q)
@@ -4282,13 +4334,16 @@ class RoPE(Function):
         k = self.rotatek(k)
         return q, k
 
-    def __backward__(self, grad_q, grad_k):
+    def backward(self, grad_q, grad_k):
         grad_q = self.rotateq.backward(grad_q)
         grad_k = self.rotatek.backward(grad_k)
         return grad_q, grad_k
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
-class RoPE_bkup(Function):
+
+class RoPE_bkup:
     """
     Rotary Positional Embedding
 
@@ -4300,7 +4355,7 @@ class RoPE_bkup(Function):
     """
 
     def __init__(self, base=10000.0):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.base = base
 
 
@@ -4365,7 +4420,7 @@ class RoPE_bkup(Function):
         return gx
 
 
-    def __forward__(self, q, k):
+    def forward(self, q, k):
         if q.shape != k.shape:
             raise ValueError(
                 f"RoPE requires q and k to have the same shape: "
@@ -4380,7 +4435,7 @@ class RoPE_bkup(Function):
         return q, k
 
 
-    def __backward__(self, grad_q, grad_k):
+    def backward(self, grad_q, grad_k):
         if grad_q.shape != grad_k.shape:
             raise ValueError(
                 f"RoPE requires grad_q and grad_k to have the same shape: "
@@ -4394,6 +4449,9 @@ class RoPE_bkup(Function):
 
         return grad_q, grad_k
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 
 
 #### Attention機構 #################################################
@@ -4402,10 +4460,10 @@ class RoPE_bkup(Function):
 # mask:self attentionで時系列を扱う場合に自身より先の時刻を無視するなど
 # score_damp:コンテクストベクトルが大きい場合にaが大きくなりすぎるのを抑制
 # 
-class AttentionUnit_bkup(Function):
+class AttentionUnit_bkup:
     """ 汎用AttentionUnit(MultiHead対応) """
     def __init__(self, head=1, **kwargs): 
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         print('Initialize', self.__class__.__name__, 'head =', head, kwargs)
 
         if isinstance(head, int):
@@ -4440,7 +4498,7 @@ class AttentionUnit_bkup(Function):
         self.tril = None # causalityの制御のマスク
         self.mask = None # 無効トークンのマスク
        
-    def __forward__(self, q, k, v, *, mask=None, dropout=0.0):
+    def forward(self, q, k, v, *, mask=None, dropout=0.0):
         self.q = q                                   # query
         self.k = k                                   # key
         self.v = v                                   # value
@@ -4494,7 +4552,7 @@ class AttentionUnit_bkup(Function):
             raise ValueError(f"Mask shape {mask.shape} must be ({B}, {Tk})" \
                            + self.__class__.__name__)
        
-        a = self.softmax(a)
+        a = self.softmax.forward(a)
         
         if self.regularizer is not None: 
             self.loss = self.regularizer.forward(a)
@@ -4511,7 +4569,7 @@ class AttentionUnit_bkup(Function):
         #self.y = y                                   # (B,Tq,hq*Hv)
         return y                                     
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         q = self.q
         k = self.k
         v = self.v
@@ -4569,11 +4627,14 @@ class AttentionUnit_bkup(Function):
         gv = gv.transpose(0,2,1,3).reshape(B,Tv,Cv) # (B,hv,Tv,Hv)->(B,Tv,Cv)
         return gq, gk, gv
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
-class AttentionCore(Function):
+
+class AttentionCore:
     """ Attention演算とその微分（入出力は B,h,T,H） """
     def __init__(self, **kwargs): 
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         print('Initialize', self.__class__.__name__, kwargs)
 
         causality   = kwargs.pop('causality',         False) # 時系列の前後関係 
@@ -4594,7 +4655,7 @@ class AttentionCore(Function):
         self.tril = None # causalityの制御のマスク
         self.mask = None # 無効トークンのマスク
        
-    def __forward__(self, q, k, v, *, mask=None, use_regularizer=True, **kwargs):
+    def forward(self, q, k, v, *, mask=None, use_regularizer=True, **kwargs):
         self.use_regularizer = use_regularizer and self.regularizer is not None
         self.q, self.k, self.v = q, k, v
         B, hq,Tq,Hq = q.shape
@@ -4636,7 +4697,7 @@ class AttentionCore(Function):
             raise ValueError(f"Mask shape {mask.shape} must be ({B}, {Tk})" \
                            + self.__class__.__name__)
        
-        a = self.softmax(a)
+        a = self.softmax.forward(a)
         
         if self.use_regularizer:
             self.loss = self.regularizer.forward(a)
@@ -4653,7 +4714,7 @@ class AttentionCore(Function):
         self.a = a                                   # attention_weight
         return y                                     
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         q, k, v = self.q, self.k, self.v
         a = self.a
         B, hq,Tq,Hq = q.shape
@@ -4693,6 +4754,9 @@ class AttentionCore(Function):
 
         return gq, gk, gv
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 
 class StatelessSoftmax:
     """ QueryChunkAttention用のSoftmax """
@@ -4706,7 +4770,7 @@ class StatelessSoftmax:
         max_v = np.max(v, axis=-1, keepdims=True)
         exp_a = np.exp(v - max_v)
         del v
-        sum_exp_a = snp.sum(exp_a, axis=-1, keepdims=True)
+        sum_exp_a = np.sum(exp_a, axis=-1, keepdims=True)
         y = exp_a / sum_exp_a
         return y.astype(Config.dtype, copy=False)
 
@@ -4716,13 +4780,13 @@ class StatelessSoftmax:
     def backward(self, gy, y):
         if self.lowp:
             y = y.astype('float32')
-            y /= snp.sum(y, axis=-1, keepdims=True)
+            y /= np.sum(y, axis=-1, keepdims=True)
             g = gy.astype('float32')
         else:
             g = gy
 
         gx = y * g
-        sumdx = snp.sum(gx, axis=-1, keepdims=True)
+        sumdx = np.sum(gx, axis=-1, keepdims=True)
         gx -= y * sumdx
         gx /= self.temperature
 
@@ -4737,7 +4801,7 @@ class QueryChunkAttentionUnit_bkup(AttentionUnit_bkup):
         self.softmax = StatelessSoftmax(temperature=temperature)
         self.DO = StatelessDropout()
        
-    def __forward__(self, q, k, v, *, mask=None, dropout=0.0):
+    def forward(self, q, k, v, *, mask=None, dropout=0.0):
         self.q = q                                   # query
         self.k = k                                   # key
         self.v = v                                   # value
@@ -4815,7 +4879,7 @@ class QueryChunkAttentionUnit_bkup(AttentionUnit_bkup):
             if self.mask is not None:
                 a_chunk += (self.mask - 1.0) * snp.inf # 無効個所は-inf
 
-            a_soft_chunk = self.softmax(a_chunk)
+            a_soft_chunk = self.softmax.forward(a_chunk)
 
             if self.regularizer is not None:
                 a_soft[:,:,i:j,:] = a_soft_chunk
@@ -4841,7 +4905,7 @@ class QueryChunkAttentionUnit_bkup(AttentionUnit_bkup):
         #self.y = y
         return y                                      # (B,Tq,hq*Hv)
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         q = self.q
         k = self.k
         v = self.v
@@ -4898,7 +4962,7 @@ class QueryChunkAttentionUnit_bkup(AttentionUnit_bkup):
             if self.mask is not None:
                 a_chunk += (self.mask - 1.0) * snp.inf # 無効個所は-inf
 
-            a_soft_chunk = self.softmax(a_chunk)
+            a_soft_chunk = self.softmax.forward(a_chunk)
 
             if dropout > 0:
                 dropout_mx_chunk = dropout_mx[:,:,i:j,:]
@@ -4959,7 +5023,7 @@ class QueryChunkAttentionCore(AttentionCore):
         self.softmax = StatelessSoftmax(temperature=temperature)
         self.DO = StatelessDropout()
        
-    def __forward__(self, q, k, v, *, mask=None, use_regularizer=True, **kwargs):
+    def forward(self, q, k, v, *, mask=None, use_regularizer=True, **kwargs):
         self.use_regularizer = use_regularizer and self.regularizer is not None
         self.q, self.k, self.v = q, k, v
         B, hq,Tq,Hq = q.shape
@@ -5026,7 +5090,7 @@ class QueryChunkAttentionCore(AttentionCore):
             if self.mask is not None:
                 a_chunk += (self.mask - 1.0) * snp.inf # 無効個所は-inf
 
-            a_soft_chunk = self.softmax(a_chunk)
+            a_soft_chunk = self.softmax.forward(a_chunk)
 
             if self.use_regularizer:
                 a_soft[:,:,i:j,:] = a_soft_chunk
@@ -5052,7 +5116,7 @@ class QueryChunkAttentionCore(AttentionCore):
         self.iter += 1
         return y                                      # (B,hq,Tq,Hv)
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         q, k, v = self.q, self.k, self.v
         B, hq,Tq,Hq = q.shape
         Bk,hk,Tk,Hk = k.shape
@@ -5093,7 +5157,7 @@ class QueryChunkAttentionCore(AttentionCore):
             if self.mask is not None:
                 a_chunk += (self.mask - 1.0) * snp.inf # 無効個所は-inf
 
-            a_soft_chunk = self.softmax(a_chunk)
+            a_soft_chunk = self.softmax.forward(a_chunk)
 
             if dropout > 0:
                 dropout_mx_chunk = dropout_mx[:,:,i:j,:]
@@ -5147,28 +5211,31 @@ class QueryChunkAttentionCore(AttentionCore):
 #  デコーダの隠れ層から受け取った query に対応する
 #  エンコーダ出力から選んだコンテクストベクトルを得る
 # 
-class SimpleAttentionLayer(Function):
+class SimpleAttentionLayer:
     """
     入力はx:key&valueとq:query　　　　
     このLayerはAttentionCoreを使う　
 
     """
     def __init__(self, *configuration, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.unit = AttentionCore()
         print('Initialize', self.__class__.__name__)
         
-    def __forward__(self, x, q, **kwargs):
+    def forward(self, x, q, **kwargs):
         q = q[:, None, :, :] # (B,Tq,C) -> (B,1,Tq,C)
         x = x[:, None, :, :] # (B,Tk,C) -> (B,1,Tk,C)
         y = self.unit.forward(q, x, x, **kwargs) # keyとvalueは同じものを与える
         return y[:, 0, :, :] # (B,1,Tq,C) -> (B,Tq,C)
 
-    def __backward__(self, grad_y):       # grad_yは下流から受け取る勾配
+    def backward(self, grad_y):       # grad_yは下流から受け取る勾配
         grad_y = grad_y[:, None, :, :] # (B,Tq,C) -> (B,1,Tq,C)
         grad_q, grad_k, grad_v = self.unit.backward(grad_y)
         grad_x = grad_k + grad_v          # keyとvalueに同じものを与えたことに対応
         return grad_x[:, 0, :, :], grad_q[:, 0, :, :] # ヘッド軸を除去
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
 
 class KVCache:
@@ -5211,12 +5278,12 @@ class KVCache:
         return self.K[:, :, :self.length, :], self.V[:, :, :self.length, :]
 
 
-class SelfAttention(Function):
+class SelfAttention:
     """ multiple heads of self_attention in parallel """
     def __init__(self, emb_dim=None, head_dim=None, n_head=1,
                  #scale=True, temperature=1.0, entropy_decay=True,
                  **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
 
         if isinstance(n_head, int):
             n_head = n_head, n_head, n_head
@@ -5302,7 +5369,7 @@ class SelfAttention(Function):
         # モデルの生成処理で、新しい系列の開始時やキャッシュ解放時に呼ぶ。
         self.kv_cache.reset()
 
-    def __forward__(self, x, *, offset=0, **kwargs):
+    def forward(self, x, *, offset=0, **kwargs):
         use_cache = kwargs.pop('use_cache', False)
         if None in (*self.config, *self.linear_i.config, *self.linear_o.config):
             self.fix_configuration(x.shape)
@@ -5342,7 +5409,7 @@ class SelfAttention(Function):
         self.y = y
         return y
 
-    def __backward__(self, gy, flush=True):
+    def backward(self, gy, flush=True):
         if self.use_cache:
             raise RuntimeError("KVCache does not support backward")
         _, head_dim, n_head = self.config
@@ -5382,6 +5449,9 @@ class SelfAttention(Function):
     def entropy(self):
         return self.attention.entropy
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 
 class MultiHeadSelfAttention(SelfAttention):
     """ multiple heads of self_attention in parallel """
@@ -5395,11 +5465,11 @@ class SingleHeadSelfAttention(SelfAttention):
         print(self.__class__.__name__, emb_dim, head_dim, kwargs)
         super().__init__(emb_dim, head_dim, 1, **kwargs)
         
-class MultiHeadSelfAttention2(Function):
+class MultiHeadSelfAttention2:
     """ 先にhead分割し、各SingleAttentionに配る """
     def __init__(self, emb_dim=None, head_dim=None, n_head=1,
                  scale=True, temperature=1.0, optimize='Adam', **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         if emb_dim is not None and head_dim is None:
             head_dim = emb_dim // n_head
         self.config = emb_dim, head_dim, n_head
@@ -5432,7 +5502,7 @@ class MultiHeadSelfAttention2(Function):
         self.linear_o.config = emb_dim, emb_dim
         print(self.__class__.__name__, 'fix_configuration', shape, self.config)
 
-    def __forward__(self, x, **kwargs):
+    def forward(self, x, **kwargs):
         if None in (*self.config,
                     *self.linear_q.config,
                     *self.linear_k.config,
@@ -5459,7 +5529,7 @@ class MultiHeadSelfAttention2(Function):
         self.y = y
         return y
         
-    def __backward__(self, gy):
+    def backward(self, gy):
         emb_dim, head_dim, n_head = self.config
         gz = self.DO.backward(gy)
         gz = self.linear_o.backward(gz)
@@ -5502,35 +5572,41 @@ class MultiHeadSelfAttention2(Function):
         e_rng = np.max(e_head) - np.min(e_head)
         return e_std, e_rng
 
-class SpatialSelfAttention(Function):
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+class SpatialSelfAttention:
     """ 画像データを処理するAttention機構 """
     def __init__(self, n_head=1, scale=1.0, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.attention = SelfAttention(n_head=n_head, **kwargs)
         self.scale = scale
 
-    def __forward__(self, x, **kwargs):
+    def forward(self, x, **kwargs):
         B, C, H, W = x.shape
-        y = snp.reshape(x, (B, C, H*W))
-        y = snp.transpose(y, (0, 2, 1))
-        y = self.attention(y, **kwargs)
-        y = snp.transpose(y, (0, 2, 1))
-        y = snp.reshape(y, (B, C, H, W))
+        y = np.reshape(x, (B, C, H*W))
+        y = np.transpose(y, (0, 2, 1))
+        y = self.attention.forward(y, **kwargs)
+        y = np.transpose(y, (0, 2, 1))
+        y = np.reshape(y, (B, C, H, W))
         return x + self.scale * y
 
-    def __backward__(self, gy, flush=True):
+    def backward(self, gy, flush=True):
         B, C, H, W = gy.shape
         gx = self.scale * gy           
-        gx = snp.reshape(gx, (B, C, H*W))
-        gx = snp.transpose(gx, (0, 2, 1))  
+        gx = np.reshape(gx, (B, C, H*W))
+        gx = np.transpose(gx, (0, 2, 1))  
         gx = self.attention.backward(gx, flush=flush)
-        gx = snp.transpose(gx, (0, 2, 1))
-        gx = snp.reshape(gx, (B, C, H, W))
+        gx = np.transpose(gx, (0, 2, 1))
+        gx = np.reshape(gx, (B, C, H, W))
         gx += gy
         return gx
 
     def update(self, eta=0.001, **kwargs):
         self.attention.update(eta=eta, **kwargs)
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
 class ParametersForContextualSelfAttention:
     """
@@ -5583,7 +5659,7 @@ class ParametersForContextualSelfAttention:
         self.grad_q = grads[2]
         
         
-class ContextualSelfAttention(Function):
+class ContextualSelfAttention:
     """
     時系列入力xに対してコンテキストベクトルyを返す
     即ち、入力の時系列に並ぶものの重要なことを抽出して文脈とする
@@ -5594,7 +5670,7 @@ class ContextualSelfAttention(Function):
     """
     def __init__(self, *configuration, n_head=1,
                  linear_v=False, linear_k=False, q_shape=(1,1,-1), **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         if len(configuration) == 2:
             m, n = configuration
         if len(configuration) == 1:
@@ -5650,7 +5726,7 @@ class ContextualSelfAttention(Function):
         m, n = self.config
         return m, n
 
-    def __forward__(self, x, **kwargs):
+    def forward(self, x, **kwargs):
         self.x = x
         if None in self.config or self.q is None:
             #print(self.__class__.__name__, '.input.shape', x.shape)
@@ -5672,7 +5748,7 @@ class ContextualSelfAttention(Function):
         y = y.transpose(0,2,1,3).reshape(B, n)
         return y
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         x = self.x
         m, n = self.config
         B, T, _ = x.shape
@@ -5695,6 +5771,9 @@ class ContextualSelfAttention(Function):
         gx = gxk + gxv
 
         return gx
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
     
 
 class ContextualSelfAttentionZ1(ContextualSelfAttention):
@@ -5707,7 +5786,7 @@ class ContextualSelfAttentionZ1(ContextualSelfAttention):
         super().__init__(*configuration, **kwargs)
         self.softmax = Activators.Softmax()
 
-    def __forward__(self, x):
+    def forward(self, x):
         if None in self.config:
             #print(self.__class__.__name__, '.input.shape', x.shape)
             self.fix_configuration(x.shape)
@@ -5735,7 +5814,7 @@ class ContextualSelfAttentionZ1(ContextualSelfAttention):
         #input()
         return y
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         x = self.x
         a = self.a
         m, n = self.config
@@ -5797,7 +5876,7 @@ class ContextualSelfAttentionZ2(ContextualSelfAttention):
             self.w[...] = 1; self.q[...] = 1 # for debug
         print(self.__class__.__name__, 'init_parameters', m, n)
 
-    def __forward__(self, x):
+    def forward(self, x):
         if None in self.config:
             #print(self.__class__.__name__, '.input.shape', x.shape)
             self.fix_configuration(x.shape)
@@ -5826,7 +5905,7 @@ class ContextualSelfAttentionZ2(ContextualSelfAttention):
         #print('### y =', y.shape)
         return y
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         x = self.x
         a = self.a
         m, n = self.config
@@ -5889,7 +5968,7 @@ class ContextualSelfAttentionZ4(ContextualSelfAttention):
             self.w[...] = 1; self.q[...] = 1 # for debug
         print(self.__class__.__name__, 'init_parameters', m, n)
 
-    def __forward__(self, x):
+    def forward(self, x):
         if None in self.config:
             #print(self.__class__.__name__, '.input.shape', x.shape)
             self.fix_configuration(x.shape)
@@ -5916,7 +5995,7 @@ class ContextualSelfAttentionZ4(ContextualSelfAttention):
         #print('### y =', y.shape)
         return y
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         x = self.x
         a = self.a
         m, n = self.config
@@ -5952,16 +6031,16 @@ class ContextualSelfAttentionZ4(ContextualSelfAttention):
 
 
 #### ドロップアウト ###############################################　
-class Dropout(Function):
+class Dropout:
     """ inverted_dropout """ 
     def __init__(self, preset=None, inplace=False):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.preset = preset
         self.dropout_mx = None          # はじめて伝播する際に必要
         self.dropout_ratio = None       # 直前のforwardで実際に使ったdropout率
         self.inplace = inplace          # inplace演算とするかどうか
         
-    def __forward__(self, x, *, dropout=0.0, **kwargs): # x→y,ドロップアウト率(非学習時は0)
+    def forward(self, x, *, dropout=0.0, **kwargs): # x→y,ドロップアウト率(非学習時は0)
         if self.preset is not None and dropout==0.0:
             dropout = self.preset
         y = x if self.inplace else x.copy() # inplaceではyはxと同一
@@ -5976,7 +6055,7 @@ class Dropout(Function):
             self.dropout_mx = 1         # ドロップアウトしたりしなかったりに対応   
         return y                        # inplaceの場合にはx更新で返り値不要
 
-    def __backward__(self, gy):         # 順伝播時に無効化したニューロンは逆伝播しない
+    def backward(self, gy):         # 順伝播時に無効化したニューロンは逆伝播しない
         gx = gy if self.inplace else gy.copy() # inplaceではgxはgyと同一
 
         gx *= self.dropout_mx
@@ -5986,18 +6065,21 @@ class Dropout(Function):
 
         return gx                       # inplaceの場合にはgy更新で返り値不要 
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 
 #### ドロップアウト ###############################################　
-class Dropout2(Function):
+class Dropout2:
     """ direct_dropout """
     def __init__(self, preset=None, inplace=False):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.preset = preset
         self.dropout_mx = None          # はじめて伝播する際に必要
         self.dropout_ratio = None       # 最後に学習時に使ったdropout率
         self.inplace = inplace          # inplace演算とするかどうか
         
-    def __forward__(self, x, *, dropout=0.0, **kwargs): # x→y,ドロップアウト率(非学習時は0)
+    def forward(self, x, *, dropout=0.0, **kwargs): # x→y,ドロップアウト率(非学習時は0)
         if self.preset is not None and dropout==0.0:
             dropout = self.preset
         y = x if self.inplace else x.copy() # inplaceではyはxと同一
@@ -6011,10 +6093,13 @@ class Dropout2(Function):
             y *= (1 - dropout)
         return y                        # inplaceの場合にはx更新で返り値不要    
             
-    def __backward__(self, gy):         # 順伝播時に無効化したニューロンは逆伝播しない
+    def backward(self, gy):         # 順伝播時に無効化したニューロンは逆伝播しない
         gx = gy if self.inplace else gy.copy() # inplaceではgxはgyと同一
         gx *= self.dropout_mx           # 順伝播時の情報を使う
         return gx
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
 class StatelessDropout:
     """ QueryChunkAttention用のDropout """ 
@@ -6047,13 +6132,13 @@ class StatelessDropout:
 #  注：backward では、時系列の全域にわたり、勾配を逆伝播する必要があるから、
 #      forward で出力を使用しなかった範囲については backward で順次算出される
 #      リカレントなパスからの勾配のみを伝播する
-class Capture(Function): 
-    def __forward__(self, x, *, width=None):
+class Capture: 
+    def forward(self, x, *, width=None):
         self.x = x
         self.config = None, None, width
         if width is None:
             return x
-        #super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         #print('Capture', x.shape, 'width', width, end='|')
         if   x.ndim==3:
             B, Tf, m = x.shape
@@ -6070,7 +6155,7 @@ class Capture(Function):
             y = y.reshape(B, m)
         return y
 
-    def __backward__(self, grad_y):
+    def backward(self, grad_y):
         Tf, m, width = self.config
         x = self.x
         if width is None:
@@ -6088,6 +6173,9 @@ class Capture(Function):
         if x.ndim==2:
             grad_x = grad_x.reshape(B, n)
         return grad_x
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
     
 def set_axis_and_shape(shape, axis, exclude=False):
     """ shapeとaxisからexcludeに従い、新たな形状とそこから外れる軸を得る """
@@ -6114,11 +6202,11 @@ def set_axis_and_shape(shape, axis, exclude=False):
     
 
 #### 正規化のクラス #######################################################
-class Normalization(Function):
+class Normalization:
     """ 平均0標準偏差1にする標準化(正規化の一種) """
     def __init__(self, axis=None, ppl=False, eps=1e-12,
                  mask_enable=False, inplace=False, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         #print('Initialize', self.__class__.__name__, axis, ppl)#, kwargs)
         self.axis = axis
         self.ppl = ppl
@@ -6153,7 +6241,7 @@ class Normalization(Function):
             self.OFm.update(self.mu_ppl,    self.mu_ppl    - self.mu,    eta=0.1)
             self.OFs.update(self.sigma_ppl, self.sigma_ppl - self.sigma, eta=0.1)
 
-    def __forward__(self, x, *, train=False):
+    def forward(self, x, *, train=False):
         self.x = x
         if self.ppl and self.mu_ppl is None:
             #print(self.__class__.__name__, 'input.shape', x.shape)
@@ -6181,7 +6269,7 @@ class Normalization(Function):
         y += x * self.mask           # inplaceでは誤動作 
         return y 
    
-    def __backward__(self, gy):
+    def backward(self, gy):
         x = self.x
         y = self.y                   # inplaceではxと同一
         n = x.size//self.sigma.size  # 畳んだ大きさ
@@ -6207,7 +6295,7 @@ class Normalization(Function):
         gx += gy * self.mask
         return gx 
 
-    def __forward__bkup(self, x, *, train=False):
+    def forwardbkup(self, x, *, train=False):
         """ 参照用の処理 """
         self.x = x
         if self.ppl and self.mu_ppl is None:
@@ -6226,7 +6314,7 @@ class Normalization(Function):
         self.mask = sigma < self.eps # sigmaが極小値の場合には正規化しない
         return y * (1 - self.mask) + x * self.mask
    
-    def __backward__bkup(self, gy):
+    def backwardbkup(self, gy):
         """ 参照用の処理 """
         x = self.x
         y = self.y
@@ -6247,10 +6335,13 @@ class Normalization(Function):
         gx = gx0 + gx1 + gx2
         return gx * (1 - self.mask) + gy * self.mask
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 #### スケーリングとバイアスを適用するクラス ###############################
-class ScaleAndBias(Function):
+class ScaleAndBias:
     def __init__(self, axis=None, exclude=False, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         #print('Initialize', self.__class__.__name__, axis, exclude)#, kwargs)
         self.axis = axis
         self.remain_axis = None
@@ -6273,7 +6364,7 @@ class ScaleAndBias(Function):
         self.OFg.update(self.gamma, self.ggamma, eta, **kwargs) 
         self.OFb.update(self.beta,  self.gbeta,  eta, **kwargs)  
                
-    def __forward__(self, x):
+    def forward(self, x):
         self.x = x
         if self.gamma is None:
             self.init_parameters(x.shape)
@@ -6281,22 +6372,25 @@ class ScaleAndBias(Function):
         y += self.beta
         return y
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         x = self.x
         self.gbeta  = np.sum(gy, axis=self.remain_axis, keepdims=True)
         self.ggamma = np.sum(x * gy, axis=self.remain_axis, keepdims=True)
         gx = gy * self.gamma
         return gx 
 
-    def __forward__bkup(self, x):
+    def forwardbkup(self, x):
         if self.gamma is None:
             self.init_parameters(x.shape)
         return self.gamma * x + self.beta
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 #### スカラ値によるスケーリングを適用するクラス ###############################
-class ScalarScale(Function):
+class ScalarScale:
     def __init__(self, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         optimize = kwargs.pop('optimize',     'SGD')       # 勾配降下法
         self.OFg = cf.eval_in_module(optimize, Optimizers, is_bias=True) # 最適化関数
         self.gamma = None
@@ -6307,36 +6401,42 @@ class ScalarScale(Function):
     def update(self, eta=0.001, **kwargs): # 他のパラメタの更新と呼応して更新
         self.OFg.update(self.gamma, self.ggamma, eta, **kwargs) 
                
-    def __forward__(self, x):
+    def forward(self, x):
         self.x = x
         if self.gamma is None:
             self.init_parameters()
         y = x * self.gamma    # xを温存しないと逆伝播出来ない
         return y
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         x = self.x
         self.ggamma = np.sum(x * gy)
         gx = gy * self.gamma
         return gx 
 
-class FixedScale(Function):
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+class FixedScale:
     def __init__(self, scale=1.0):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.scale = scale
 
-    def __forward__(self, x):
+    def forward(self, x):
         return x * self.scale
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         return gy * self.scale
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 #### 正規化の汎用ベース #### 
-class GeneralNormalizationBase(Function):
+class GeneralNormalizationBase:
     def __init__(self, axis=None, ppl=False, scale_and_bias=False, exclude=False,
                  eps=1e-12, inplace=False, 
                  **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.ppl = ppl
         if (type(scale_and_bias) is not bool
                 and not (type(scale_and_bias) is str and scale_and_bias == 'scale')):
@@ -6403,7 +6503,7 @@ class GeneralNormalizationBase(Function):
                 self.gbeta = np.zeros_like(self.beta)
         self.n_accum = 0
 
-    def __forward__(self, x, *, train=False):
+    def forward(self, x, *, train=False):
         self.x = x
         if (self.ppl and self.mu_ppl is None) or (self.sb and self.gamma is None):
             self.init_parameters(x.shape)
@@ -6424,7 +6524,7 @@ class GeneralNormalizationBase(Function):
            
         return y        
 
-    def __backward__(self, gy, flush=True):
+    def backward(self, gy, flush=True):
         x = self.x
         n = x.size // self.sigma.size        # 正規化対象の要素数
         z = (x - self.mu) / self.sigma       # Norm出力=Scale&Bias入力
@@ -6454,12 +6554,15 @@ class GeneralNormalizationBase(Function):
         gx += z * (gsigma / n)
         return gx
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 
 #### 正規化の汎用ベース #### 
-class GeneralNormalizationBase2(Function):
+class GeneralNormalizationBase2:
     def __init__(self, axis=None, ppl=False, scale_and_bias=False, exclude=False,
                        inplace=False, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         #print('Initialize', self.__class__.__name__)
         self.ppl = ppl
         self.normalization = Normalization(axis=axis, ppl=ppl, inplace=inplace, **kwargs)
@@ -6478,19 +6581,22 @@ class GeneralNormalizationBase2(Function):
         if self.sb:
             self.scale_and_bias.update(eta, **kwargs)
                
-    def __forward__(self, x, *, train=False):
+    def forward(self, x, *, train=False):
         y = self.normalization.forward(x, train=train)
         if self.sb:
             y = self.scale_and_bias.forward(y)
         return y        
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         if self.sb:
             gx = self.scale_and_bias.backward(gy)
         else:
             gx = gy # gyをインプレース更新
         gx = self.normalization.backward(gx)   
         return gx 
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
 class BatchNormalization(GeneralNormalizationBase):
     def __init__(self, scale_and_bias=False, inplace=False, **kwargs):
@@ -6582,11 +6688,11 @@ class InstanceNorm2d(GeneralNormalizationBase):
         super().__init__(**kwargs)
 
 #### RMS正規化の汎用ベース #### 
-class RootMeanSquareNormalization(Function):
+class RootMeanSquareNormalization:
     def __init__(self, axis=None, ppl=False, scale_and_bias=False, exclude=False,
                  eps=1e-12, inplace=False, 
                  **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         if (type(scale_and_bias) is not bool
                 and not (type(scale_and_bias) is str and scale_and_bias == 'scale')):
             raise ValueError("scale_and_bias must be False, True, or 'scale'")
@@ -6653,7 +6759,7 @@ class RootMeanSquareNormalization(Function):
                 self.gbeta = np.zeros_like(self.beta, dtype=dtype)
         self.n_accum = 0
 
-    def __forward__(self, x, *, train=False):
+    def forward(self, x, *, train=False):
         self.x = x
         if (self.ppl and self.sigma_ppl is None) or (self.sb and self.gamma is None):
             self.init_parameters(x.shape)
@@ -6672,7 +6778,7 @@ class RootMeanSquareNormalization(Function):
         return y.astype(Config.dtype, copy=False)
 
 
-    def __backward__(self, gy, flush=True):
+    def backward(self, gy, flush=True):
         x = self.x
         v = x.astype('float32') if self.lowp else x
         n = x.size // self.sigma.size
@@ -6709,6 +6815,9 @@ class RootMeanSquareNormalization(Function):
             gx = gx.astype(Config.dtype, copy=False)
 
         return gx
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
     
 class RMSNormalization(RootMeanSquareNormalization):
     def __init__(self, axis=-1, scale_and_bias=False, inplace=False, **kwargs):
@@ -6798,9 +6907,9 @@ class rms_batch_norm_2d(RMSBatchNorm2d):
     pass
 
 #### 層正規化 #####################################################
-class LayerNormalization_bkup(Function):
+class LayerNormalization_bkup:
     def __init__(self, axis=None, ppl=False, scale_and_bias=False, **kwargs):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         print('Initialize', self.__class__.__name__)
         self.ppl = ppl
         self.normalization = Normalization(axis, ppl, **kwargs)
@@ -6819,13 +6928,13 @@ class LayerNormalization_bkup(Function):
         if self.sb:
             self.scale_and_bias.update(eta, **kwargs)
                
-    def __forward__(self, x, *, train=False):
+    def forward(self, x, *, train=False):
         y = self.normalization.forward(x, train=train)
         if self.sb:
             y = self.scale_and_bias.forward(y)
         return y        
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         if self.sb:
             gx = self.scale_and_bias.backward(gy)
         else:
@@ -6833,10 +6942,13 @@ class LayerNormalization_bkup(Function):
         gx = self.normalization.backward(gy)   
         return gx 
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 #### バッチノーマライゼーションの関数 ###############################
-class batch_normalization2(Function):
+class batch_normalization2:
     def __init__(self, *n):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         print('Initialize', self.__class__.__name__)   
         self.OFg = cf.eval_in_module('AdaGrad', Optimizers, is_bias=True) # 最適化関数
         self.OFb = cf.eval_in_module('AdaGrad', Optimizers, is_bias=True) # 最適化関数
@@ -6860,7 +6972,7 @@ class batch_normalization2(Function):
         self.OFm.update(self.mu_ppl,  self.mu_ppl  - self.mu,  eta=0.1)#, g_clip=100)
         self.OFv.update(self.var_ppl, self.var_ppl - self.var, eta=0.1)#, g_clip=100)
                
-    def __forward__(self, x, *, train=False):
+    def forward(self, x, *, train=False):
         if self.mu_ppl is None:
             #print(self.__class__.__name__, 'input.shape', x.shape)
             self.init_parameters(x.shape[1:])
@@ -6883,7 +6995,7 @@ class batch_normalization2(Function):
         xhat = (x - mu) / (np.sqrt(var) + 1e-12)            
         return self.gamma * xhat + self.beta
 
-    def __backward__(self, gy):
+    def backward(self, gy):
         #mask  = self.mask
         istd = 1 / np.sqrt(self.var) 
         iN   = 1 / len(gy)      # バッチサイズ
@@ -6897,16 +7009,19 @@ class batch_normalization2(Function):
         gz_sum = np.sum(gz, axis=0, keepdims=True)
         gx   = gz - (gz_sum * iN)
         return gx 
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
         #return gx * (1 - mask) + gy * mask # BN非対象の場合にはgyを直にgxに伝播
 
 #### L2ノーマライゼーションの関数 ###############################
-class L2Normalize(Function):
+class L2Normalize:
     def __init__(self, axis=None):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         self.axis = axis
         self.config = None
     
-    def __forward__(self, x):
+    def forward(self, x):
         x = np.array(x)
         l2n = np.sum(x**2, axis=self.axis, keepdims=True)**0.5
         y = x / l2n
@@ -6915,7 +7030,7 @@ class L2Normalize(Function):
         self.y = y
         return y
    
-    def __backward__(self, gy=1):
+    def backward(self, gy=1):
         x = self.x
         y = self.y
         l2n = self.l2n
@@ -6927,40 +7042,46 @@ class L2Normalize(Function):
         gx = gx0 + gx1
         return gx
 
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
 
 ### 平坦化 #####################################################
-class Flatten(Function):
+class Flatten:
     def __init__(self):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         print("Functionsに定義されたものを使ってください")
         self.config = None
 
-    def __forward__(self, x, *args, **kwargs):
+    def forward(self, x, *args, **kwargs):
         self.x_shape = x.shape
         return x.reshape(self.x_shape[0], -1)
 
-    def __backward__(self, gy=1):
+    def backward(self, gy=1):
         if isinstance(gy, np.ndarray):
             return gy.reshape(*self.x_shape)
         else:
             return np.ones(self.x_shape, dtype=Config.dtype)
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
         
 ### 平均 #######################################################
-class Mean(Function):
+class Mean:
     def __init__(self, axis=None, keepdims=False):
-        super().__init__()
+        pass  # Function.__init__ is not needed in ufiesia
         print("Functionsに定義されたものを使ってください")
         self.axis = axis
         self.keepdims=keepdims
         
-    def __forward__(self, x):
+    def forward(self, x):
         self.x_shape = x.shape
         self.x_size  = x.size
         y = np.mean(x, axis=self.axis, keepdims=self.keepdims)
         self.y_shape = y.shape
         return y
 
-    def __backward__(self, gy=1):
+    def backward(self, gy=1):
         gy = gy if isinstance(gy, np.ndarray) else np.array(gy, dtype=Config.dtype) 
         gy = np.broadcast_to(gy, self.y_shape)  # 先ずはyの形状に合わせる
         if self.axis is not None:               # 畳まれた軸は1、他は元の形状
@@ -6972,6 +7093,9 @@ class Mean(Function):
         gx = (1/n) * gy.reshape(gy_shape)
         gx = np.broadcast_to(gx, self.x_shape)
         return gx
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
 # BaseLayerのカテゴリ辞書の登録
 #BaseLayer.resolve_categories(globals())
