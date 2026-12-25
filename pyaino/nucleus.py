@@ -1,10 +1,9 @@
 # nucleus
 # define by runによる自動微分の核心モジュール
-# 20261224 A.Inoue
+# 20261225 A.Inoue
 
 from pyaino.Config import *
 import weakref
-import os, sys
 import warnings, copy
 
 def asndarray(x):
@@ -87,27 +86,6 @@ class XArray(np.ndarray):
         obj.name = data.name if hasattr(data, 'name') else None
         return obj
 
-def record_log():
-    """ Config.log_setをlog_fileに記録する """
-    main_dir = os.getcwd()
-    log_file = Config.log_file
-    file_path = os.path.join(main_dir, log_file)
-    debug_print(file_path, 'に Config.log_set が記録されます。')
-    with open(file_path, "a") as f:
-        for l in Config.log_set:
-            f.write(str(l)+'\n')
-    Config.log_set.clear()    
-
-def clear_log():
-    """ Config.function_listを空にする """
-    Config.function_list.clear()
-
-    #main_dir = os.getcwd()
-    #log_file = Config.log_file
-    #file_path = os.path.join(main_dir, log_file)
-    #with open(file_path, "w") as f:
-    #    pass # 何も書かない
-
 def as_tuple(x):
     """ タプル形式に正規化する """
     if isinstance(x, tuple):
@@ -121,31 +99,23 @@ def as_tuple(x):
 class Function:
     """ 微分可能関数の基底クラス """
     
-    def __init__(self, log=False, log_file='log_file.txt', preserve_attr=False):
-        self.inputs = None
-        self.outputs = None
+    def __init__(self):
         self.generation = 0
         if not hasattr(self, 'config'): # 派生クラスのコントラクタの設定を壊さないように
             self.config = None          # layerとして使う場合に必要
-        self.outputs_copy = None # weakrefでdeadしないようにするため
-        self.output_shapes = None     # 同上仮処置20240927
-        self.graph_exist = False # 仮20241003
-        self.preserve_attr = preserve_attr # 出力の上書き時のアトリビュート保護
-        self.called_in_forward  = None 
-        self.called_in_backward = None 
-        self.io_aliases = () # forward内で保持した入出力の別名属性名
+        self.reset_io()
 
-        if Config.log_function:
-            Config.function_list.append(id(self))
-
-        # 後日preserve_attrは削除予定20260912AI
-        if preserve_attr:
-            raise ValueError(
-                "preserve_attr=True is no longer supported. "
-                "Backward state must be preserved by the Function subclass."
-            )            
-
-
+    def reset_io(self):
+        """ 演算に伴う入出力関連情報を初期化する """
+        self.inputs = None
+        self.outputs = None
+        self.outputs_copy = None        # weakrefでdeadしないようにするため
+        self.output_shapes = None
+        self.graph_exist = False
+        self.called_in_forward = None
+        self.called_in_backward = None
+        self.io_aliases = ()            # forward内で保持した入出力の別名属性名
+    
     def forward(self, *inputs, **kwargs):# kwargsはグラフ生成対象外
         """ 逆伝播のためにグラフを作りつつ順伝播 """
         '''
@@ -161,11 +131,7 @@ class Function:
         引数のうち、*inputsは*xsとして派生クラスの__forward__()メソッドに渡され、
         **kwargsはそのまま渡される．前者は計算グラフ生成の対象であり、後者は対象外．
         '''
-        # 入出力は前回の状態を明示的に破棄し、CuPy poolで再利用可能になる時期を前倒し
-        self.inputs  = None 
-        self.outputs = None 
-        self.graph_exist = False
-        self.outputs_copy = None
+        self.reset_io() # 前回の状態を明示的に破棄、CuPy poolで再利用可能時期を前倒し
         self.called_in_forward  = Config.in_forward  # 私は誰かのforward の中で呼ばれた
         self.called_in_backward = Config.in_backward # 私は誰かのbackwardの中で呼ばれた
 
@@ -199,10 +165,6 @@ class Function:
             self.io_aliases = ()
         del attrs_before, xs
         ys = as_tuple(ys)
-
-        # 属性保護が必要な場合だけ各出力をコピー 後日削除予定20260912AI
-        if self.preserve_attr:
-            ys = tuple(y.copy() for y in ys)
 
         self.output_shapes = [y.shape if isinstance(y, np.ndarray) else () for y in ys]    
 

@@ -1,5 +1,5 @@
 # Config
-# 20261222 A.Inoue
+# 20261225 A.Inoue
 #try:
 #    import cupy as np
 #except:
@@ -17,9 +17,6 @@ class Config:
     operator_state = 0
     enable_debug_print = False
     preserve_weakref_obj = False
-    log_function = False
-    #log_file = 'log_file.txt'
-    function_list = []
     in_forward  = False # Function.__forward__  の実行中のみ True
     in_backward = False # Function.__backward__ の実行中のみ True
 
