@@ -1,6 +1,6 @@
 """pyaino.nucleus の回帰試験。IDLEのF5、または python -m pyaino.test.test_nucleus。
 引数なしではNumPyと導入済みのCuPyを試験。引数 numpy / cupy で個別実行。
-通常微分14件、高階微分11件、走査状態5件、backtrace 9件、AttentionCore 2件、グラフ管理9件、高階微分の追加確認2件、接続と独立走査8件、勾配グラフ10件の計70件。
+通常微分14件、高階微分11件、走査状態5件、backtrace 9件、AttentionCore 2件、グラフ管理9件、高階微分の追加確認2件、接続と独立走査8件、勾配グラフ10件、演算子の初回切り替え4件の計74件。
 モード間の状態の持ち越しとCuPyでの終了時障害を切り分けるため、各組を別プロセスで実行する。
 """
 import importlib.util
@@ -1020,6 +1020,61 @@ def grad_graph_checks(backend):
     print('PASS preserve expired sibling weak reference')
 
 
+def operator_checks(backend, composite):
+    """各プロセスで ID 0 から開始し、状態番号と実際の乗算の両方を確認する。"""
+    from pyaino import Config as cfg, nucleus, Functions, HDFunctions
+    np = cfg.Config.np
+    A = nucleus.HDArray
+    original = A.__mul__
+    check(np.__name__ == backend and cfg.Config.operator_state == 0, 'initial state')
+
+    def expect(state, mul):
+        check(cfg.Config.operator_state == state, f'expected operator_state {state}')
+        check(A.__mul__ is mul, 'unexpected HDArray.__mul__')
+
+    if not composite:
+        with nucleus.OperatorOverload(True):
+            expect(3, Functions.mul)
+        expect(1, original)
+        print('PASS first with 0 -> 1 -> 3 -> 1')
+
+        with nucleus.OperatorOverload(True):
+            try:
+                with nucleus.OperatorOverload(False):
+                    expect(1, original)
+                    raise ValueError('test exit')
+            except ValueError:
+                pass
+            expect(3, Functions.mul)
+        expect(1, original)
+        print('PASS nested temporary stop and exception restoration')
+        return
+
+    class Square(nucleus.CompositFunction):
+        def _forward(self, x):
+            expect(3, Functions.mul)
+            return x * x
+
+    f = Square()
+    y = f.forward(np.array([2.0], dtype=cfg.Config.dtype))
+    expect(1, original)
+    check(not cfg.Config.create_graph and not cfg.Config.derivative
+          and not cfg.Config.higher_derivative, 'mode leaked')
+    check(y.item() == 4 and f.backward(1).item() == 4, 'composite square')
+    expect(1, original)
+    print('PASS first CompositFunction restores operators')
+
+    cfg.set_higher_derivative(True)
+    expect(3, HDFunctions.mul)
+    x = A(np.array([2.0], dtype=cfg.Config.dtype))
+    gx = nucleus.gradient(x * x, x)
+    ggx = nucleus.gradient(gx, x)
+    check(gx.item() == 4 and ggx.item() == 2, 'higher derivative after composite')
+    cfg.set_higher_derivative(False)
+    expect(1, original)
+    print('PASS higher derivative after first CompositFunction')
+
+
 def worker(backend, mode):
     check(__debug__, 'Run without Python optimization')
     if backend == 'numpy':
@@ -1029,7 +1084,9 @@ def worker(backend, mode):
     print('Testing:', path)
     if mode in ('derivative', 'higher_derivative'):
         return run(backend, mode)
-    if mode in ('graph', 'graph_hd'):
+    if mode in ('operator', 'operator_composite'):
+        operator_checks(backend, mode == 'operator_composite')
+    elif mode in ('graph', 'graph_hd'):
         graph_checks(backend, mode == 'graph_hd')
     elif mode == 'grad_graph':
         grad_graph_checks(backend)
@@ -1046,7 +1103,7 @@ def worker(backend, mode):
 
 GROUPS = (('derivative', 14), ('higher_derivative', 11), ('state', 5), ('backtrace', 9),
           ('EntropyDivergence', 1), ('JSDivergence', 1), ('graph', 9), ('graph_hd', 2), ('independent', 8),
-          ('grad_graph', 10))
+          ('grad_graph', 10), ('operator', 2), ('operator_composite', 2))
 
 
 WORKER_SCRIPT = Path(__file__).resolve()
@@ -1064,7 +1121,7 @@ def run_group(backend, mode, expected):
           and not any(line.startswith('FAIL ') for line in lines))
     if ok:
         for line in lines:
-            if mode in ('graph', 'graph_hd', 'independent', 'grad_graph') and line.startswith('PASS '):
+            if mode in ('graph', 'graph_hd', 'independent', 'grad_graph', 'operator', 'operator_composite') and line.startswith('PASS '):
                 print(line)
             elif line.startswith(('  inside forward/', 'Config file:', 'NOTE:', 'PASS Entropy', 'PASS JS')):
                 print(line)
