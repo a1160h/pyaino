@@ -719,48 +719,29 @@ def reshape(x, *shape):
 class Transpose(HDFunction):
     def __init__(self, *axes):
         super().__init__()
-        if axes is None:
-            self.axes  = (1, 0)
-        elif len(axes) == 0:
-            self.axes  = (1, 0)
-        elif len(axes) == 1:
-            self.axes, = axes
+        if not axes:
+            self.axes = None
+        elif len(axes) == 1 and not isinstance(axes[0], (int, np.integer)):
+            self.axes = axes[0]
         else:
-            self.axes  = axes
-        #if self.axes is None:
-        #    self.raxes = None
-        #    return
-        axes = np.array(self.axes)
-        # 負の軸番号を正規化してから逆置換を求める。
-        self.raxes = np.argsort(axes % axes.size).tolist()
-        
+            self.axes = axes
+
+        # 軸省略時は順逆とも全軸を逆順にする。明示時は負の軸を正規化して逆置換を求める。
+        if self.axes is None:
+            self.raxes = None
+        else:
+            axes = np.array(self.axes)
+            self.raxes = np.argsort(axes % axes.size).tolist()
+
     def __forward__(self, x):
         self.x = x
-        y = np.transpose(x, self.axes)
-        return y
+        return np.transpose(x, self.axes)
 
     def __backward__(self, gy):
-        x = self.x
-        gx = transpose(gy, self.raxes)                
-        return gx * ones(x)
+        return transpose(gy, self.raxes) * ones(self.x)
 
 def transpose(x, *axes):
     return Transpose(*axes)(x)
-
-class Transpose_s(HDFunction):
-    """ nucleusと自身でVariable.Tに使う """
-    def __forward__(self, x):
-        self.x = x
-        y = np.transpose(x)
-        return y
-
-    def __backward__(self, gy):
-        x = self.x
-        gx = transpose_s(gy)
-        return gx * ones(x)
-
-def transpose_s(x):
-    return Transpose_s()(x)
 
 class Dot(HDFunction):
     def __forward__(self, x, w):
@@ -836,75 +817,39 @@ def dot(x, w):
 class MatMul(HDFunction):
     def __forward__(self, x0, x1):
         self.x0, self.x1 = x0, x1
-        y = snp.matmul(x0, x1)
-        return y
+        return snp.matmul(x0, x1)
 
     def __backward__(self, gy):
         x0, x1 = self.x0, self.x1
+        if x0.ndim == x1.ndim == 1:
+            return gy * x1 * ones(x0), gy * x0 * ones(x1)
 
-        # matrix @ matrix
-        if x0.ndim > 1 and x1.ndim > 1:
-            x0T = transpose_s(x0) if x0.ndim <= 2 \
-                  else transpose(x0, (*range(x0.ndim)[:-2], -1, -2))
-            x1T = transpose_s(x1) if x1.ndim <= 2 \
-                  else transpose(x1, (*range(x1.ndim)[:-2], -1, -2))
+        # ベクトルは左なら行、右なら列として、出力勾配にも同じ軸を補う。
+        if x0.ndim == 1:
+            x0 = reshape(x0, (1, x0.size))
+            gy = reshape(gy, (*gy.shape[:-1], 1, gy.shape[-1]))
+        elif x1.ndim == 1:
+            x1 = reshape(x1, (x1.size, 1))
+            gy = reshape(gy, (*gy.shape, 1))
 
-            gx0 = matmul(gy, x1T)
-            gx1 = matmul(x0T, gy)
+        # バッチ軸を保ち、末尾の行と列だけを交換する。
+        x0T = transpose(x0, (*range(x0.ndim - 2), -1, -2))
+        x1T = transpose(x1, (*range(x1.ndim - 2), -1, -2))
+        gx0 = matmul(gy, x1T)
+        gx1 = matmul(x0T, gy)
 
-            gx0 = sum_to(gx0, np.shape(x0)) * ones(x0)
-            gx1 = sum_to(gx1, np.shape(x1)) * ones(x1)
-            return gx0, gx1
+        return self._input_grad(gx0, x0, self.x0), self._input_grad(gx1, x1, self.x1)
 
-        # vector @ vector
-        if x0.ndim == 1 and x1.ndim == 1:
-            gx0 = gy * x1
-            gx1 = gy * x0
-            return gx0 * ones(x0), gx1 * ones(x1)
+    @staticmethod
+    def _input_grad(gx, matrix, original):
+        # 右揃えで形状を合わせ、ブロードキャストしたバッチ軸を合算する。
+        if gx.shape != matrix.shape:
+            shape = (1,) * (gx.ndim - matrix.ndim) + matrix.shape
+            gx = sum_to(gx, shape)
+        if gx.shape != original.shape:
+            gx = reshape(gx, original.shape)
+        return gx * ones(original)
 
-        # vector @ matrix
-        if x0.ndim == 1 and x1.ndim > 1:
-            x0r = x0.reshape(1, -1)
-
-            x1T = transpose_s(x1) if x1.ndim <= 2 \
-                  else transpose(x1, (*range(x1.ndim)[:-2], -1, -2))
-
-            # (..., M) -> (..., 1, M)
-            gy_r = gy.reshape(*gy.shape[:-1], 1, gy.shape[-1])
-
-            gx0 = matmul(gy_r, x1T)       # (..., 1, K)
-            gx0 = gx0.reshape(*gx0.shape[:-2], gx0.shape[-1])
-
-            gx1 = matmul(x0r.transpose(), gy_r)  # (..., K, M)
-
-            gx0 = sum_to(gx0, np.shape(x0)) * ones(x0)
-            gx1 = sum_to(gx1, np.shape(x1)) * ones(x1)
-            return gx0, gx1
-
-        # matrix @ vector
-        if x0.ndim > 1 and x1.ndim == 1:
-            x0T = transpose_s(x0) if x0.ndim <= 2 \
-                  else transpose(x0, (*range(x0.ndim)[:-2], -1, -2))
-
-            x1r = x1.reshape(1, -1)
-
-            # (..., N) -> (..., N, 1)
-            gy_r = gy.reshape(*gy.shape, 1)
-
-            gx0 = matmul(gy_r, x1r)       # (..., N, K)
-
-            gx1 = matmul(x0T, gy_r)       # (..., K, 1)
-            gx1 = gx1.reshape(*gx1.shape[:-1])
-
-            gx0 = sum_to(gx0, np.shape(x0)) * ones(x0)
-            gx1 = sum_to(gx1, np.shape(x1)) * ones(x1)
-            return gx0, gx1
-
-        raise ValueError(
-            f'Unsupported dimensions for MatMul backward: '
-            f'x0.shape={x0.shape}, x1.shape={x1.shape}'
-        )
-     
 def matmul(x0, x1):
     return MatMul()(x0, x1)
 
@@ -1757,7 +1702,7 @@ if __name__=='__main__':
        
     #"""#
     print('そのほかの関数のテスト')
-    functions = Transpose, Transpose_s, Flatten, Max, Min
+    functions = Transpose, Flatten, Max, Min
     x = np.arange(12).reshape(3,4)
     print(x)
     for f in functions:

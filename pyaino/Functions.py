@@ -1,5 +1,5 @@
 # Functions 順伝播逆伝播双方に対応した関数
-# 20261221 A.Inoue
+# 20261227 A.Inoue
 
 from pyaino.Config import *
 from pyaino.nucleus import Function, HDArray
@@ -715,28 +715,27 @@ class Transpose_bkup(Function):
         return gx
 
 class Transpose(Function):
-    def __init__(self, *axes): # axesがタプルでなくても対応
+    def __init__(self, *axes):
         super().__init__()
-        #print('###', axes)
-        if axes is None:
-            self.axes = (1, 0)
-        elif len(axes)==0:
-            self.axes = (1, 0)
-        elif len(axes) > 1:    
+        if not axes:
+            self.axes = None
+        elif len(axes) == 1 and not isinstance(axes[0], (int, np.integer)):
+            self.axes = axes[0]
+        else:
             self.axes = axes
-        else: # タプルの中にタプル
-            self.axes, = axes
+
+        # 軸省略時は順逆とも全軸を逆順にする。明示時は負の軸を正規化して逆置換を求める。
+        if self.axes is None:
+            self.raxes = None
+        else:
+            axes = np.array(self.axes)
+            self.raxes = np.argsort(axes % axes.size).tolist()
 
     def __forward__(self, x):
-        y = snp.transpose(x, self.axes)
-        return y
+        return np.transpose(x, self.axes)
 
     def __backward__(self, gy):
-        axes = np.array(self.axes)
-        # 負の軸番号を正規化してから逆置換を求める。
-        axes = snp.argsort(axes % axes.size)
-        gx = snp.transpose(gy, axes.tolist())   # cupy対応 
-        return gx
+        return np.transpose(gy, self.raxes)
 
 def transpose(x, *axes):
     return Transpose(*axes)(x)
@@ -801,19 +800,41 @@ def dot(x0, x1):
 class MatMul(Function):
     def __forward__(self, x0, x1):
         self.x0, self.x1 = x0, x1
-        y = snp.matmul(x0, x1)
-        return y
+        return snp.matmul(x0, x1)
 
     def __backward__(self, gy):
         x0, x1 = self.x0, self.x1
-        #x0T = x0.T if x0.ndim <= 2 else x0.transpose(*range(x0.ndim)[:-2], -1, -2)
-        #x1T = x1.T if x1.ndim <= 2 else x1.transpose(*range(x1.ndim)[:-2], -1, -2)
-        x0T = x0.T if x0.ndim <= 2 else snp.transpose(x0, (*range(x0.ndim)[:-2], -1, -2))
-        x1T = x1.T if x1.ndim <= 2 else snp.transpose(x1, (*range(x1.ndim)[:-2], -1, -2))
+        if x0.ndim == x1.ndim == 1:
+            return gy * x1, gy * x0
+
+        # ベクトルは左なら行、右なら列として、出力勾配にも同じ軸を補う。
+        if x0.ndim == 1:
+            x0 = np.reshape(x0, (1, x0.size))
+            gy = np.reshape(gy, (*gy.shape[:-1], 1, gy.shape[-1]))
+        elif x1.ndim == 1:
+            x1 = np.reshape(x1, (x1.size, 1))
+            gy = np.reshape(gy, (*gy.shape, 1))
+
+        # バッチ軸を保ち、末尾の行と列だけを交換する。
+        x0T = np.swapaxes(x0, -1, -2)
+        x1T = np.swapaxes(x1, -1, -2)
         gx0 = snp.matmul(gy, x1T)
         gx1 = snp.matmul(x0T, gy)
-        return gx0, gx1
-     
+
+        return self._input_grad(gx0, x0, self.x0), self._input_grad(gx1, x1, self.x1)
+
+    @staticmethod
+    def _input_grad(gx, matrix, original):
+        # 右揃えで形状を合わせ、ブロードキャストしたバッチ軸を合算する。
+        if gx.shape != matrix.shape:
+            shape = (1,) * (gx.ndim - matrix.ndim) + matrix.shape
+            axes = tuple(i for i, (n, m) in enumerate(zip(gx.shape, shape)) if n != m)
+            if axes:
+                gx = np.sum(gx, axis=axes, keepdims=True)
+        if gx.shape != original.shape:
+            gx = np.reshape(gx, original.shape)
+        return gx
+
 def matmul(x0, x1):
     return MatMul()(x0, x1)
 
@@ -1786,7 +1807,7 @@ class OverloadContents:
         HDArray.original_getitem = HDArray.__getitem__
         HDArray.original_equal = HDArray.__eq__
         HDArray.original_gt    = HDArray.__gt__
-        HDArray.original_ge    = HDArray.__gt__
+        HDArray.original_ge    = HDArray.__ge__
         HDArray.original_lt    = HDArray.__lt__
         HDArray.original_le    = HDArray.__le__
 
@@ -1827,11 +1848,11 @@ class OverloadContents:
     def recover(self):
         HDArray.__neg__  = HDArray.original_neg 
         HDArray.__add__  = HDArray.original_add 
-        HDArray.__radd__ = HDArray.original_add
+        HDArray.__radd__ = HDArray.original_radd
         HDArray.__sub__  = HDArray.original_sub
         HDArray.__rsub__ = HDArray.original_rsub
         HDArray.__mul__  = HDArray.original_mul
-        HDArray.__rmul__ = HDArray.original_mul 
+        HDArray.__rmul__ = HDArray.original_rmul 
         HDArray.__truediv__  = HDArray.original_div
         HDArray.__rtruediv__ = HDArray.original_rdiv
         HDArray.__pow__  = HDArray.original_pow

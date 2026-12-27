@@ -1,6 +1,6 @@
 # nucleus
 # define by runによる自動微分の核心モジュール
-# 20261225 A.Inoue
+# 20261227 A.Inoue
 
 from pyaino.Config import *
 import weakref
@@ -383,12 +383,25 @@ class ComputationGraph:
         self.seen_func = set()  # 発見した関数のID（実行順や完了は表さない）
 
     @staticmethod
+    def assert_graph_ready(x):
+        if not isinstance(x, HDArray):
+            raise TypeError(
+                f'non HDArray found during graph construction: {type(x)}')
+        if not hasattr(x, 'generation') or not hasattr(x, 'creator'):
+            raise RuntimeError(
+                'inconsistent HDArray found during graph construction.')
+    
+    @staticmethod
     def build_graph(f, inputs, outputs):
-        """関数fの入出力を接続し、関数と出力変数の世代を設定する。"""
-        if inputs:
-            f.generation = max(x.generation for x in inputs if x is not None)
+        """ 関数fの入出力を接続し、関数と出力変数の世代を設定する """
+        f.generation = 0
+        for x in inputs:
+            if x is not None:
+                ComputationGraph.assert_graph_ready(x)
+                f.generation = max(f.generation, x.generation)
 
         for y in outputs:
+            ComputationGraph.assert_graph_ready(y)
             y.generation = f.generation + 1
             y.creator.add(f)
 
@@ -398,6 +411,7 @@ class ComputationGraph:
                 f"-> {[o.generation for o in outputs]}",
                 f"shape={[x.shape if isinstance(x, np.ndarray) else x for x in inputs]}",
                 f"-> {[y.shape if isinstance(y, np.ndarray) else y for y in outputs]}")
+
         f.graph_exist = True
 
     def backtrace(self, y, grad=None, create_graph=False):
@@ -420,26 +434,23 @@ class ComputationGraph:
             self.seen_var.add(id(y)) # 走査の起点を登録
             funcs = set(y.creator)
 
-            try:
-                self.seen_func.update(id(f) for f in funcs)
-                while funcs:
-                    f = max(funcs, key=lambda f: f.generation)
-                    funcs.remove(f)
-                    debug_print(f'<trace> {f.__class__.__name__}', f'gen={f.generation}')
-                    self.current_func = f
-                    gys = self.get_grads(f)
-                    gxs = f.backward(*gys)
-                    if gxs is not None and f.graph_exist:
-                        self.set_input_grads(f, as_tuple(gxs))
+            self.seen_func.update(id(f) for f in funcs)
+            while funcs:
+                f = max(funcs, key=lambda f: f.generation)
+                funcs.remove(f)
+                debug_print(f'<trace> {f.__class__.__name__}', f'gen={f.generation}')
+                self.current_func = f
+                gys = self.get_grads(f)
+                gxs = f.backward(*gys)
+                if gxs is not None and f.graph_exist:
+                    self.set_input_grads(f, as_tuple(gxs))
 
-                    for x in f.inputs:
-                        if x is None or id(x) not in self.seen_var:
-                            continue
-                        funcs.update(x.creator)
-                        self.seen_func.update(id(g) for g in x.creator)
-            finally:
-                self.current_func = None
-
+                for x in f.inputs:
+                    if x is None or id(x) not in self.seen_var:
+                        continue
+                    funcs.update(x.creator)
+                    self.seen_func.update(id(g) for g in x.creator)
+            self.current_func = None
 
     def get_grads(self, f):
         """ 今回の走査で登録した出力勾配を取得する。未登録なら0。 """
@@ -475,31 +486,28 @@ class ComputationGraph:
 
             else:                          # 既出で加算
                 x.grad += gx
-                if Config.create_graph:
-                    self.assert_graph_ready(x.grad)
 
-            # 高階微分のための計算グラフの整合処理
-            if Config.create_graph:
-                gx_generation = getattr(gx, 'generation', 0)
-                gx_creator = getattr(gx, 'creator', ())
-                x.grad.generation = max(x.grad.generation, gx_generation)
-                if gx_creator:
-                    x.grad.creator.update(gx_creator)
-                    self.gx_creator_update(x, gx)
-        
+            # 高階微分のための計算グラフの接続
+            if Config.create_graph and isinstance(gx, HDArray):
+                ComputationGraph.build_grad_graph(x, gx)
+                
+    @staticmethod
+    def build_grad_graph(x, gx):
+        """ 高階微分のために勾配の計算グラフを接続する """
+        ComputationGraph.assert_graph_ready(x.grad)
+        ComputationGraph.assert_graph_ready(gx)
 
-    def assert_graph_ready(self, x):
-        if not isinstance(x, HDArray):
-            raise TypeError(
-                f'non HDArray found during graph construction: {type(x)}')
-        if not hasattr(x, 'generation') or not hasattr(x, 'creator'):
-            raise RuntimeError(
-                'inconsistent HDArray found during graph construction.')
-    
-    def gx_creator_update(self, x, gx):
-        """ gxの生成者の出力==gxそのものをx.gradで置換える(弱参照に注意) """
-        for gxc in gx.creator:
-            gxc.outputs = [weakref.ref(x.grad) for y in gxc.outputs if id(gx)==id(y())]
+        x.grad.generation = max(x.grad.generation, gx.generation)
+        if gx.creator:
+            # gxの生成元をx.gradの生成元として登録する
+            x.grad.creator.update(gx.creator)
+
+            # gxはコピーまたは加算によってx.gradに集積される
+            # 高階微分の際に生成元の関数がx.gradから勾配を取得できるように、
+            # その関数が保持する出力への弱参照をgxからx.gradに差し替える
+            for gxc in gx.creator: 
+                gxc.outputs = [weakref.ref(x.grad) if y() is gx else y
+                               for y in gxc.outputs]
 
     def fix_inconsistent_variable(self, f, x):
         id_x_old = id(x)           # 元のid
