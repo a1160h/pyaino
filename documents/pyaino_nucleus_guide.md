@@ -1,6 +1,6 @@
 # pyaino nucleus の仕組みと使い方
 
-自動微分の設計・機能仕様・実装解説　｜　2026年12月24日 初版
+自動微分の設計・機能仕様・実装解説　｜　2026年12月27日
 
 ## はじめに　pyaino の設計思想と nucleus の役割
 
@@ -55,20 +55,23 @@
 
 この二つの使い方を重ねることもできる。例えば、外側の自動微分で呼ばれた部品が、内部で `CompositFunction.backward()` を明示的に呼ぶ場合である。外側の走査を保ったまま、`CompositFunction` が専用の `ComputationGraph` で内側を辿る。第10章では、この三段の組み合わせと適用条件を具体例で説明する。
 
-### nucleus の中の三つの主体
+### nucleus を構成する四つのクラス
 
-> **HDArray は変数の値と勾配を保持し、自分を生成した関数を覚えている。**  
-> **Function は入出力を含めて演算を実行する。**  
-> **ComputationGraph は計算グラフをつなぎ、辿る。**
+**変数は値と勾配を持つ。関数は入出力を含めて演算を実行する。計算グラフをつなぎ、辿るのは ComputationGraph の仕事である。** この三つの役割を、次の四つのクラスが担う。
+
+- `HDArray` は変数を表す。自分の値、勾配、自分を生成した関数を保持する。
+- `Function` は演算部品の基底クラスである。入力を受け取って出力を返し、逆方向には出力の勾配を受け取って入力の勾配を返す。
+- `HDFunction` は `Function` を継承する。逆伝播で行う演算も微分の対象にできるよう、式に使う変数とのつながりを保つ。
+- `ComputationGraph` は順伝播で変数と関数をつなぐ。逆伝播では出力変数から接続を辿り、各関数に勾配を渡して結果を入力変数に登録する。高階微分では勾配を求めた演算もつなぐ。
 
 たとえば `y = x * x + x` と書いて `y.backtrace()` を実行すると、`x.grad` に微分値が入る。式には `x` が三度出てくる。三つの寄与を足すのは誰か。もう一度 `y.backtrace()` を実行しても、なぜ答えは倍にならないのか。本書では、この式を実際に動かし、変数、関数、グラフの三者がどの時点で何をするかを順に追う。
 
-本書は [`nucleus.py`](https://github.com/a1160h/pyaino/blob/2a08f4ed727fff6ecfe9b6f82ba256cfa64ad223/pyaino/nucleus.py) と [`test/test_nucleus.py`](https://github.com/a1160h/pyaino/blob/2a08f4ed727fff6ecfe9b6f82ba256cfa64ad223/pyaino/test/test_nucleus.py)（[対象コミット `2a08f4e`](https://github.com/a1160h/pyaino/commit/2a08f4ed727fff6ecfe9b6f82ba256cfa64ad223)）に基づく。第1章から例を実行できる。演算部品を自分で定義するときは第3章、逆伝播の処理をコードと照合するときは第6章を参照されたい。
+第1章で式を動かし、第2章で計算グラフの実体を確かめる。第3章では同じ式のどこまでを一つの部品にするかを変え、内部のグラフ処理を省く方法を示す。第8章では、一回目の逆伝播で求めた勾配が次の微分の起点になる仕組みを扱う。実装と照合する際は [nucleus.py](../pyaino/nucleus.py) と [test_nucleus.py](../pyaino/test/test_nucleus.py) を参照されたい。
 
 ## 目次
 
 1. [一つの式を動かす](#s1)
-2. [三者の担務とグラフの実体](#s2)
+2. [四つのクラスと計算グラフの実体](#s2)
 3. [二通りの逆伝播と演算部品の書き方](#s3)
 4. [HDArray と配列の扱い](#s4)
 5. [順伝播とグラフの接続](#s5)
@@ -77,7 +80,7 @@
 8. [高階微分のための計算グラフ](#s8)
 9. [参照とメモリの管理](#s9)
 10. [通常の関数による組み合わせと CompositFunction](#s10)
-11. [設定と補助機能の参照表](#s11)
+11. [演算子の切り替え・設定・補助機能](#s11)
 12. [試験と動作の切り分け](#s12)
 
 <a name="s1"></a>
@@ -154,7 +157,7 @@ assert y.item() == 6 and gx.item() == 5
 
 <a name="s2"></a>
 
-## 2　三者の担務とグラフの実体
+## 2　四つのクラスと計算グラフの実体
 
 ### 2.1　設計の原則
 
@@ -164,12 +167,19 @@ assert y.item() == 6 and gx.item() == 5
 
 「基底クラス・派生クラス」は継承関係、「呼び出し元・呼び出し先」は実行時の関係、「生成元の関数・出力変数」はグラフ上の関係を指す。ある関数の中で別の関数を呼んでも、両方が同じグラフのノードになるとは限らない。
 
-### 2.2　どこに何が残るか
+### 2.2　四つのクラスの定義と、各インスタンスに残る情報
+
+`class HDArray(np.ndarray)` の `np` は、実行環境に応じて選んだ NumPy または CuPy である。配列そのものに勾配や生成元を記録するので、次の関数に出力変数を渡すだけで、その変数をどこから受け取ったかも伝わる。
+
+`class Function` が定めるのは、一つの演算を実行する手順である。個々の派生クラスは `__forward__()` と `__backward__()` に計算式を書く。`class HDFunction(Function)` はこの手順を継承する。基底クラスは実行する部品が `HDFunction` かどうかによって、派生クラスに渡す配列と演算子の扱いを選ぶ。高階微分に対応する部品では、逆伝播の式にも微分可能な演算を使う。
+
+`class ComputationGraph` の静的メソッドはどの部品にも共通の規則で接続を作る。インスタンスメソッドは、ある変数を起点にどこまで辿り、どこに勾配が届いたかを管理する。
 
 | 主体 | 保持するもの | 仕事 |
 |---|---|---|
 | `HDArray` | 配列の値、`creator`、`generation`、`grad`、`name` | 変数の状態を保持し、逆伝播の起点になる |
 | `Function` | 自分の入出力、形状、世代、個別の演算が必要とする値 | 順伝播と逆伝播を実行し、グラフに接続できる形に入出力を整える |
+| `HDFunction` | `Function` と共通の情報、逆伝播の式で使う入力や出力への参照 | 勾配を求める式に元の変数を使い、その依存関係を次の微分に引き継ぐ |
 | `ComputationGraph` | `current_func`、`seen_var`、`seen_func` | 関数と変数をつなぎ、走査順を決め、勾配を取り出し、登録する |
 
 **計算グラフの接続規則は共通であり、走査状態はインスタンスごとに独立している。**
@@ -179,6 +189,7 @@ assert y.item() == 6 and gx.item() == 5
 | 処理 | 呼び出し先 | 記録する場所 |
 |---|---|---|
 | すべての部品に共通する接続 | 静的メソッド `ComputationGraph.build_graph(f, inputs, outputs)` | 関数と出力変数の属性 |
+| 勾配を求めた演算の接続 | 静的メソッド `ComputationGraph.build_grad_graph(x, gx)` | `x.grad` の世代・生成元と、生成元の出力への弱参照 |
 | `HDArray.backtrace()` や `nucleus.gradient()` からの走査 | モジュールに一つ用意した `nucleus.computation_graph` | このインスタンスの `current_func`、`seen_var`、`seen_func` |
 | `CompositFunction.backward()` からの内部走査 | 各 `CompositFunction` が持つ `self.graph` | そのインスタンス固有の同じ三属性 |
 
@@ -342,9 +353,71 @@ for f in (square_plus_x, SquarePlusX()):
 
 順伝播で乗算と加算を行うことは同じであり、数値計算の途中で一時配列が必要になることもある。この例で確認したのはグラフが扱う関数の数である。実際にどれだけ時間やメモリを節約できるかは、対象の処理で測定する。
 
-### 3.5　部品を提供するときの約束
+### 3.5　内蔵する部品をそのまま使い、上位モジュールを一つのノードにする
 
-- `f(x)` は `f.__call__(x)` を経て `f.forward(x)` へ進む。通常、派生クラスは `__forward__` と `__backward__` を定義する。独自の初期化が必要なら `super().__init__()` を呼ぶ。
+前節の `SquarePlusX` は、逆伝播の式を自分で計算した。では、乗算と加算にそれぞれ用意されている逆伝播を利用しながら、全体を一つのノードにできるだろうか。
+
+`Mul` と `Add` を内蔵する `Block` を `nucleus.Function` の派生クラスとして定義する。`Block` を使う側は `y = block(x)` と書き、部品を提供する側は `Block.__backward__()` に内蔵する二つの部品の呼び出し順と勾配の合算を書く。
+
+```python
+from pyaino.Config import *
+
+set_derivative(True)
+from pyaino import nucleus
+from pyaino import Functions as F
+
+class Block(nucleus.Function):
+    def __init__(self):
+        super().__init__()
+        self.mul = F.Mul()
+        self.add = F.Add()
+
+    def __forward__(self, x):
+        u = self.mul(x, x)
+        return self.add(u, x)
+
+    def __backward__(self, gy):
+        gu, direct = self.add.backward(gy)
+        left, right = self.mul.backward(gu)
+        return direct + left + right
+
+def expression(x):
+    return x * x + x
+
+block = Block()
+graph = nucleus.computation_graph
+for operation, expected in [(expression, (2, 3)), (block, (1, 2))]:
+    x = np.hdarray([2.0], dtype=Config.dtype)
+    y = operation(x)
+    y.backtrace()
+    counts = len(graph.seen_func), len(graph.seen_var)
+    print(y.item(), x.grad.item(), counts)
+    assert (y.item(), x.grad.item()) == (6, 5)
+    assert counts == expected
+
+assert block.graph_exist
+assert not block.mul.graph_exist and not block.add.graph_exist
+```
+
+| 外側の走査で確認できるもの | `expression(x)` | `block(x)` |
+|---|---|---|
+| 発見した関数 | `Add`、`Mul` | `Block` |
+| 勾配を登録した変数 | `y`、`u`、`x` | `y`、`x` |
+| `x` への寄与 1、2、2 を足す場所 | `ComputationGraph.set_input_grads()` | `Block.__backward__()` |
+
+**順伝播で、どこまでを記録するか。** `block(x)` の入口ではグラフ生成が有効である。`Function.forward()` は `x` と記憶領域を共有する `ndarray` のビューを用意し、`Block.__forward__()` の実行中だけ `create_graph` を偽にする。内蔵する `Mul` と `Add` もそれぞれ `forward()` を実行する。出力形状と逆伝播に使う値を保存したところで数値を返すので、内部の `u` をグラフ用の変数に包む処理も、二つの関数をつなぐ処理も省ける。`Block.__forward__()` から戻ると外側の設定に戻り、元の `x` と `Block` と出力 `y` がつながる。
+
+**逆伝播で、どこからを部品に任せるか。** 外側の走査は `y` から `Block` を見つけ、`block.backward(gy)` を呼ぶ。`gy = 1` のとき、加算が返す `gu` と `direct` はともに 1、乗算が返す `left` と `right` はともに 2 である。`Block` が合計 5 を返すので、外側はそれを一度だけ `x` に登録する。`gu` は次の呼び出しに直接渡せばよい。外側の走査が `u.grad` を管理したり、次に実行する関数として `Mul` を探したりする必要はない。
+
+**何を節約できるか。** 内部の中間変数に付けるグラフ情報、各ノードの入出力参照、中間勾配を登録するためのコピーを省ける。走査候補の管理、世代による実行順の選択、勾配の取り出しと登録も外側の一ノード分で済む。内蔵する部品の演算、重み、逆伝播用に保存する値、計算途中の配列は引き続き必要である。表の件数はグラフが扱う対象を数えたもので、メモリ使用量や実行時間の比率を表すものではない。
+
+実際の例が [Neuron.py](../pyaino/Neuron.py) の `SelfAttention(Function)` である。順伝播で `self.attention.forward(q, k, v, **kwargs)` を呼び、逆伝播で `gq, gk, gv = self.attention.backward(gx)` として三つの勾配を受け取る。`MultiHeadSelfAttention` は `SelfAttention` を継承する。モデルを組み立てる側は、注意機構の内部で三つの勾配をどう受け渡すかを意識せず、この上位モジュールを一つの部品としてつなげられる。
+
+この構成では、外側が define by run、内側が define and run である。上位モジュールを普通の Python 関数にまとめただけなら、内部で実行した個々の演算がグラフに残る。どこまでの逆伝播を提供者が引き受けるかが、外側のグラフが扱う単位を決める。
+
+### 3.6　部品を提供するときの約束
+
+- `f(x)` は `f.__call__(x)` を経て `f.forward(x)` へ進む。通常、派生クラスは `__forward__` と `__backward__` を定義する。独自の初期化が必要なら、派生クラスで固有の引数を受け取り、基底クラスには引数を渡さず `super().__init__()` を呼ぶ。
 - `__forward__` は順伝播の結果を返す。後で必要になる入力や出力は `self.x`、`self.y` などに保存する。二乗では入力だけで足りる。
 - `__backward__` は出力の並びに対応する勾配を受け、位置入力の並びに対応する勾配を返す。ブロードキャストした入力には、その入力の形状へ寄与を集約して返す。勾配を返さない位置には `None` を置く。
 - `self.inputs`、`self.outputs` は基底クラスが管理する。部品が自分の計算に必要な値を保存しておけば、グラフの弱参照を解決する手順を個々の部品に持ち込まずに済む。自動微分を使わない ufiesia と演算定義を共有しやすい理由もここにある。
@@ -404,11 +477,11 @@ assert x.grad.item() == 4
 
 ### 4.3　数値を計算する場所と接続を残す場所
 
-`HDArray` には、演算子を pyaino の関数に結び付ける役割もある。`x * x` をグラフの一部にしたいときは、対応するオーバーロードが有効な状態で `HDArray` に対して演算する。一方、部品の局所計算で使う積は、その部品の `__backward__` が微分を引き受ける。
+`HDArray` には、演算子を pyaino の関数に結び付ける役割もある。`x * x` をグラフの一部にしたいときは、対応するオーバーロードが有効な状態で `HDArray` に対して演算する。一方、部品の局所計算で使う積は、その部品の `__backward__` が微分を引き受ける。第11.2節で、演算子の切り替えと状態 ID を乗算の例で説明する。
 
 通常の `Function` は位置引数の `HDArray` を `ndarray` のビューにしてから演算する。キーワード引数やインスタンス属性の中身までは変換しない。そこから `HDArray` が入れば、演算子が働く可能性はある。
 
-`HDFunction` の順伝播では演算子を一時停止しても配列の型は残る。集約や軸の操作でライブラリが配列メソッドを呼ぶ際、引数の渡し方が pyaino 側と合わないことがある。`safe_np` は、このような数値演算を安全に委ねるための補助モジュールである。例えば、本書の対象版の [`safe_np.py`](https://github.com/a1160h/pyaino/blob/2a08f4ed727fff6ecfe9b6f82ba256cfa64ad223/pyaino/safe_np.py) の `sum` を見てみよう。NumPy 環境では `HDArray` を `asarray` で通常の配列に戻してから集約する。CuPy 環境では `_cupy_reduction` を経由して `ndarray` の集約メソッドを呼ぶ。
+`HDFunction` の順伝播では演算子の置き換えを停止しても配列の型は残る。集約や軸の操作で NumPy や CuPy が配列メソッドを呼ぶ際、引数の渡し方が pyaino 側と合わないことがある。こうした箇所では [safe_np.py](../pyaino/safe_np.py) を通して数値演算を行う。たとえば、`sum` で数値だけを集約する場合と、集約の操作自体を次の微分で辿る場合とでは、必要な情報が異なる。
 
 判断の目安は「この演算そのものを、次の微分で辿る必要があるか」である。辿る演算には微分対応の部品を使う。数値だけ欲しい箇所では通常の配列演算を使い、配列の型やバックエンドの差を吸収する必要があれば `safe_np` を使う。
 
@@ -418,7 +491,7 @@ assert x.grad.item() == 4
 
 ### 5.1　`Function.forward(*inputs, **kwargs)` の処理順
 
-1. 前回の `inputs`、`outputs`、`outputs_copy` を `None` にし、`graph_exist` を `False` にする。呼び出された時点の `Config.in_forward` と `Config.in_backward` を `called_in_forward`、`called_in_backward` に記録する。
+1. `self.reset_io()` で入出力に関する状態を初期化する。続いて、呼び出された時点の `Config.in_forward` と `Config.in_backward` を `called_in_forward`、`called_in_backward` に記録する。
 2. 位置引数が一個のリストまたはタプルなら、警告して中身を位置入力として展開する。`**kwargs` は演算には渡すが、自動的にグラフの入力には加えない。
 3. 別の順伝播の中で呼ばれた場合は、属性辞書を浅くコピーしておく。演算後にどの属性が入出力を保持したかを調べるためである。
 4. `in_forward=True` の範囲で `__forward__` を呼ぶ。通常の `Function` は `HDArray` の位置入力をビューにし、内部では `create_graph=False` とする。`HDFunction` は元の位置入力を渡し、演算子オーバーロードを一時停止する。
@@ -426,6 +499,12 @@ assert x.grad.item() == 4
 6. 外側の `Config.create_graph` が無効ならここで返す。有効なら次節の手順で接続する。
 
 単一出力では中身を一つ返す。複数出力では、グラフを作らない経路はタプル、作る経路はリストを返す。どちらも `y, z = f(x)` と展開できる。
+
+**なぜインスタンスの生成時にも、順伝播のたびにも初期化するのか。** コンストラクタは、まだ一度も演算していない部品の状態を定める。順伝播の冒頭では、同じ部品をもう一度使うために前回の入出力への参照を外す。どちらも同じ初期状態から始められるよう、共通の処理を `reset_io()` にまとめている。
+
+例えば、グラフを作った直後に、同じ部品をグラフを作らずに使うとする。今回の順伝播は手順6で終了するため、前回の `inputs` や `outputs` を新しい参照で上書きする機会がない。入口で初期化しておけば、前回の接続を今回のものと取り違えずに済む。ほかに参照がなければ、以前の配列の領域を CuPy のメモリプールでより早く再利用できる。
+
+一方、前回の逆伝播に必要な情報も更新される。二つの演算を別々のノードとして残す必要があれば、それぞれに別のインスタンスを使う。第11章に初期化の対象を示す。
 
 ### 5.2　入力を揃え、出力を作り、接続してから保持する
 
@@ -448,7 +527,13 @@ if Config.preserve_weakref_obj:
 
 **接続**　`build_graph` は `@staticmethod` を付けて定義している。呼び出しの第1引数 `self` は順伝播を実行した `Function` 自身であり、定義側の引数 `f` に当たる。接続に走査状態は使わないので、`ComputationGraph` のインスタンスを指定する必要はない。
 
-`ComputationGraph.build_graph(f, inputs, outputs)` は実体のままの入出力を受け取る。入力がある場合、少なくとも一つは変数であることを前提に、`None` を除く入力の最大世代を `f.generation` とする。各出力には `f.generation + 1` を設定し、`creator` に `f` を加える。最後に `f.graph_exist` を真にする。呼び出し元は返り値を使わない。関数と変数の属性がその場で更新される。
+`ComputationGraph.build_graph(f, inputs, outputs)` は、実体のままの入出力を受け取る。
+
+1. `f.generation` を 0 にする。各入力について `None` を飛ばし、`assert_graph_ready(x)` で確認しながら世代の最大値を求める。対象となる入力がなければ 0 のままである。
+2. 出力を一つずつ `assert_graph_ready(y)` で確認し、`y.generation = f.generation + 1` として `y.creator` に `f` を加える。
+3. 接続を終えると `f.graph_exist` を真にする。呼び出し元は更新された関数と変数をそのまま使う。
+
+静的メソッド `assert_graph_ready` は、対象が `HDArray` でなければ `TypeError`、`generation` または `creator` が欠けていれば `RuntimeError` を送出する。検査と接続を順に行うので、途中で例外になれば、そこまでの処理結果は残る。
 
 **保持**　必要な出力の別名を揃えた後、関数が持つ出力参照を弱参照にする。利用者には実体を返す。接続処理は関数が出力をどう保持するかを知る必要がない。これが三引数で接続する理由である。
 
@@ -483,7 +568,9 @@ if Config.preserve_weakref_obj:
 4. `funcs` から世代が最大の関数 `f` を取り出し、`current_func` に設定する。同世代の関数の実行順は指定しない。
 5. `get_grads(f)` で出力順に勾配を並べ、`gxs = f.backward(*gys)` を実行する。`gxs` が `None` でなく `f.graph_exist` が真なら、`set_input_grads(f, as_tuple(gxs))` で入力に登録する。
 6. `f.inputs` のうち `None` を除き、今回勾配を登録した変数の生成元を `funcs` に加える。発見した ID も記録し、候補が尽きるまで手順4に戻る。
-7. 走査ループを抜けるときは例外時も `finally` で `current_func` を `None` に戻す。設定も元に戻す。二つの集合は次の走査開始まで残る。例外発生時までの記録を調べることもできる。
+7. 正常に走査を終えると `current_func` を `None` に戻す。二つの集合は次の走査開始まで残す。
+
+**走査が途中で止まったとき。** 手順4で `current_func` を設定した後に例外が起きると、処理中の関数と、その時点の二つの集合が残る。例外は呼び出し元へ伝わり、`using_config` の範囲を抜けると `Config.create_graph` は元に戻る。関数が残っている同じインスタンスで再び走査を始めようとすると、手順1で拒否される。このため起点の勾配と走査記録を保ったまま、停止した関数の入力や出力を調べられる。起点の勾配の形状が合わないなど、手順4に入る前の失敗では `current_func` は未設定である。
 
 | 状態 | 何を表すか | 読むときの注意 |
 |---|---|---|
@@ -610,17 +697,64 @@ print(y.item(), gx.item(), ggx.item())  # 4.0 4.0 2.0
 
 `create_graph` はその時点の演算を記録するかを制御する。`y.backtrace(create_graph=True)` と書いても、通常の `Function` の `__backward__` で既に数値として計算された式を後から復元することはできない。高階微分では順伝播を始める前にモードと部品を選ぶ。
 
-### 8.3　勾配を変数として登録する
+### 8.3　勾配の値を集め、その値を求めた演算をつなぐ
 
-グラフ生成中の `set_input_grads` は初回に `HDArray(gx.copy())` を作る。加算後は `assert_graph_ready` で `HDArray` かどうかと `generation`、`creator` の存在を確認する。次の処理は初回と加算で共通である。
+第1章の `y = x * x + x` を高階微分の設定で計算してみよう。`x = 2` なら一階微分は `1 + 2 + 2 = 5` である。次に求めたいのは、この 5 が `x` の変化に応じてどう変わるかである。加算から直接届く 1 は変化しない。乗算の二つの入力から届く項は、それぞれ `x` が 1 増えると 1 増える。したがって二階微分は 2 になる。
 
-1. 届いた `gx` の世代を読む。属性がなければ 0 とする。`x.grad` の世代には、これまでと今回の大きい方を残す。
-2. `gx.creator` に生成元があれば `x.grad.creator` に加える。
-3. `gx_creator_update(x, gx)` が、生成元から出力へ向く弱参照を登録先の `x.grad` に合わせる。次の走査はこの登録先を起点にする。
+ここで、ある一つの入力位置について `backward()` が返した勾配を `gx`、すべての経路から `x` に届いた勾配の登録先を `x.grad` と書き分ける。
 
-最後の処理は、値のコピーと生成元集合のコピーだけでは、生成元が元の `gx` を指し続けるために必要になる。この版の実装は出力リストを `gx` と同一の参照に絞って再構成する。生成元が複数出力を持つ場合にほかの出力を維持できるかは、第7章の通常微分の試験では確認していない。
+**値を集めるのは `set_input_grads()` である。** `gx is None` ならその位置を飛ばす。初回は `gx.copy()` を使い、グラフ生成中なら `HDArray(gx.copy())` を `x.grad` とする。以降は `x.grad += gx` で足し込む。最初に届く `gx` が通常の `ndarray` でも、グラフ生成中の登録先には後から生成元を追加できる。
 
-### 8.4　順伝播を ndarray 化できる範囲
+**勾配の計算グラフをつなぐのは `build_grad_graph()` である。** 値の登録後、`Config.create_graph` が真で、かつ届いた `gx` が `HDArray` のときに、静的メソッド `ComputationGraph.build_grad_graph(x, gx)` を呼ぶ。
+
+1. `assert_graph_ready` で登録先 `x.grad` と、届いた `gx` の両方を確認する。
+2. `x.grad.generation` と `gx.generation` の大きい方を登録先の世代とする。生成元が空でも世代は反映する。
+3. `gx.creator` に生成元があれば、`x.grad.creator` に加える。別の経路から届いた生成元も残る。
+4. 各生成元が持つ `outputs` のうち、`gx` 自身を指す弱参照だけを `x.grad` への弱参照に差し替える。
+
+#### なぜ、生成元から出力へ向かう参照まで揃えるのか
+
+二回目の逆伝播は `x.grad` を起点にする。まず `x.grad.creator` から、勾配を計算した関数を見つける。次に `get_grads()` がその関数の `outputs` を読み、各出力に今回届いた勾配を取り出す。ここで二つの向きの接続が必要になる。
+
+| 二回目の走査で行うこと | 参照する情報 |
+|---|---|
+| 登録先から生成元 `gxc` を見つける | `x.grad.creator` |
+| `gxc` から勾配が届いた出力を見つける | `gxc.outputs` の該当位置の弱参照 |
+
+コピーや加算を経た `x.grad` と、もとの `gx` は別のオブジェクトである。`gxc.outputs` が `gx` を指したままなら、`x.grad` に設定した初期勾配を、その位置から読み出せない。そこで、出力の位置を保って参照先を揃える。たとえば二出力の関数の第2出力が `gx` なら、第2出力だけを差し替える。第1出力の弱参照は、参照先が既に解放されていてもその位置に残す。これで `backward(*gys)` の引数の並びが保たれる。
+
+### 8.4　通常の部品と高階微分用の部品を同じ式で使う
+
+`y = x² + 3x` のうち、二乗には `HDFunction` の部品を使い、3倍には通常の `Function` を使う。3倍の部品が返す勾配は `3 * gy` である。ここでは `gy = 1` なので、この項は `x` に依存しない。
+
+```python
+from pyaino.Config import *
+
+set_higher_derivative(True)
+from pyaino import nucleus
+from pyaino import HDFunctions as H
+
+class Triple(nucleus.Function):
+    def __forward__(self, x):
+        return 3 * x
+
+    def __backward__(self, gy):
+        return 3 * gy
+
+x = np.hdarray([2.0], dtype=Config.dtype)
+y = H.square(x) + Triple()(x)
+gx = nucleus.gradient(y, x)
+assert gx.item() == 7
+ggx = nucleus.gradient(gx, x)
+assert ggx.item() == 2
+print(y.item(), gx.item(), ggx.item())  # 10.0 7.0 2.0
+```
+
+一回目には二乗から 4、3倍から 3 が届く。どちらが先に届いても合計は 7 である。通常の `ndarray` で届いた 3 は加算に参加する。二乗の項からは `2x` を計算した演算も引き継ぐ。二回目にはその演算を辿って 2 が得られる。
+
+**この例で正しい二階微分を得られる条件に注意したい。** 例えば通常の `Function` に二乗を任せると、そこで数値として返した `2x` は `x` に依存していても、その依存関係を辿れない。高階微分が必要な経路では、逆伝播の式が微分対象にどう依存するかを見て部品を選ぶ。
+
+### 8.5　順伝播を ndarray 化できる範囲
 
 `HDFunction` の `__forward__` でも、内部の数値計算を `ndarray` に委ねる設計は可能である。外側で入力の `HDArray` を保持し、出力を変数として接続し、逆伝播の式が必要な変数を参照できることが条件になる。現行版は元の入力を渡す。
 
@@ -659,7 +793,7 @@ print(y.item(), gx.item(), ggx.item())  # 4.0 4.0 2.0
 - `outputs` は、その属性をどの接続済み変数に差し替えるかを示す。
 - `inputs` は、入力自体を返した場合に入力側の保存参照まで書き換えるのを防ぐ。
 
-ここで参照先を変えるのは、個別の演算部品が保存した値とグラフ上の出力を一致させるためである。第8章の `gx_creator_update` は、同様の問題を逆伝播で生成された勾配の側で扱う。
+ここで参照先を変えるのは、個別の演算部品が保存した値とグラフ上の出力を一致させるためである。第8章の `build_grad_graph()` は、同様の問題を逆伝播で生成された勾配の側で扱う。
 
 <a name="s10"></a>
 
@@ -781,7 +915,7 @@ for seed, expected in [(1, 5), (3, 15)]:
 
 ### 10.4　独立するものと、引き続き注意すること
 
-- **再入の判定はインスタンス単位で行う。** 外側が走査中でも、別の待機中のインスタンスで走査を開始できる。処理中の同じインスタンスに再入すると、起点の勾配や集合を変更する前に `RuntimeError` になる。
+- **再入の判定はインスタンス単位で行う。** 外側が走査中でも、別の待機中のインスタンスで走査を開始できる。処理中の同じインスタンスに再入すると、起点の勾配や集合を変更する前に `RuntimeError` になる。 内部の走査で例外が起きて外側まで伝わると、内側にはそこで処理していた関数、外側には内部走査を呼び出した部品が残る。双方の `current_func` を見ると、どの部品の内部でどの演算が止まったかを区別できる。
 - **変数の勾配は変数自身が持つ。** 上の例では、通常の `Block` が `ndarray` のビューを内部へ渡し、`Square` がそれを別の `HDArray` に包む。配列の値を共有していても `grad` は別々である。内外に同一の `HDArray` を直接渡すと、走査用の集合を分けても同じ `grad` に書き込むため、外側の勾配を上書きし得る。
 - **内部の計算結果を使い直せるかは、部品の参照管理に依存する。** 第9章のように、内部で呼ばれた通常の部品は逆伝播後に参照を解放することがある。上の例では初期勾配ごとに順伝播から実行している。
 - **明示的な逆伝播には実行条件がある。** `Config.create_graph` が真のときは、`CompositFunction.backward()` が `NotImplementedError` を送出する。専用の走査状態を用意しても、この呼び出しが高階微分に対応するわけではない。
@@ -794,7 +928,7 @@ for seed, expected in [(1, 5), (3, 15)]:
 
 <a name="s11"></a>
 
-## 11　設定と補助機能の参照表
+## 11　演算子の切り替え・設定・補助機能
 
 ### 11.1　モードと一時設定
 
@@ -813,32 +947,119 @@ for seed, expected in [(1, 5), (3, 15)]:
 
 `HDArray` の基底クラスは `nucleus` の読み込み時に決まる。配列ライブラリや演算子の切り替えを検証するときは、常設試験と同様にプロセスを分けると、先に読み込んだモジュールや設定の影響を切り分けられる。
 
-### 11.2　OperatorOverload(state=True, HDF=False)
+### 11.2　OperatorOverload と四つの状態 ID
 
-`HDF` は演算子の置き換え先を `Functions` と `HDFunctions` から選び、`state` は有効化・停止のどちらを行うか指定する。`OverloadContents` の `save`、`overload`、`recover` を使って操作する。
+#### 式に書いた乗算が Mul の呼び出しになるまで
 
-| `Config.operator_state` | 意味 |
-|---:|---|
-| 0 | 初期状態。最初の構築時に元の演算子を保存して 1 になる |
-| 1 | 元の演算子を保存済みで、置き換えは停止中 |
-| 3 | 置き換えが有効 |
-| 2 | この版では不正な状態として構築時に例外になる |
+第1章では、`x * x` と書くだけで、二つの入力と一つの出力を持つ `Mul` が計算グラフに現れた。このとき Python の乗算と pyaino の演算部品を結び付けるのが `OperatorOverload` である。
 
-`OperatorOverload(True)()` は 1 から 3 へ、`OperatorOverload(False)()` は 3 から 1 へ切り替える。`operator_overload()` は前者の簡略形である。`with` で使うと `__enter__` で切り替え、`__exit__` で保存した状態に応じて復帰する。すでに 3 のまま別の種類を指定しても、置き換えを再実行する経路には入らない。
+`x` が `HDArray` なら、`x * x` の計算には `HDArray.__mul__` が使われる。`set_derivative(True)` で通常微分を有効にすると、`HDArray.__mul__` に `Functions.mul` が割り当てられる。`Functions.mul(x, x)` は `Mul()(x, x)` を実行するので、ここから先は第5章の `Function.forward()` の手順で進む。高階微分では同じ乗算に `HDFunctions.mul` が対応する。
 
-### 11.3　Function の状態を読む
+置き換えるのは `HDArray` **クラスのメソッド** である。先に作っておいた `HDArray` にも切り替えが及ぶ。普通の `ndarray` 同士の乗算には、その配列ライブラリの演算が使われる。対象には乗算や加算のほか、添字参照の `__getitem__`、形状を変える `reshape`、集約する `sum` や `mean` などもある。
 
-| 属性 | 設定される時点と意味 |
+#### 置き換えを指示する側と、演算の対応を定める側
+
+`nucleus.OperatorOverload(state=True, HDF=False)` の `state` は有効化するか停止するかの指示である。`HDF` は使用する `OverloadContents` を選ぶ。`False` なら [Functions.py](../pyaino/Functions.py)、`True` なら [HDFunctions.py](../pyaino/HDFunctions.py) の定義を使う。
+
+| `OverloadContents` の処理 | 乗算で行うこと |
 |---|---|
-| `inputs`、`outputs` | 初期値は `None`。グラフを作る順伝播で入力実体と出力の弱参照を保存する |
-| `generation`、`graph_exist` | 初期値は 0 と偽。接続時に世代を決め、グラフがあることを記録する |
-| `output_shapes` | グラフ生成の有無にかかわらず、順伝播の後で出力順に形状を記録する |
-| `outputs_copy` | 初期値は `None`。強参照を残す設定のときに出力リストを浅く複製する |
-| `called_in_forward`、`called_in_backward` | 初期値は `None`。順伝播に入る時点の各実行フラグを保存する |
-| `io_aliases` | 初期値は空タプル。内部呼び出しで保存された入出力の別名属性名を保持する |
-| `config` | 派生クラスで既に定義してあれば維持し、未定義なら `None` にする。モジュールの `Config` とは別の属性 |
+| `save()` | 元の `HDArray.__mul__` を `HDArray.original_mul` に保存する |
+| `overload()` | 選んだモジュールの `mul` を `HDArray.__mul__` に設定する |
+| `recover()` | 保存した `HDArray.original_mul` を `HDArray.__mul__` に戻す |
 
-`Function(log=False, log_file='log_file.txt', preserve_attr=False)` の `preserve_attr=True` は `ValueError` になる。局所計算で後から必要な状態は部品側で管理する。コンストラクタの `log` と `log_file` はこの版の本体では参照されず、インスタンス ID の記録は `Config.log_function` で決まる。
+#### ID 0、1、2、3 の読み方
+
+現在の状態を表す整数が `Config.operator_state` である。元のメソッドを保存済みなら 1、置き換えが有効なら 2 として、その和を取ると各 ID の意味が分かる。二進表記では下位の桁が保存の有無、上位の桁が置き換えの有無に対応する。
+
+| ID | 二進表記 | 保存済み | 有効 | 意味 |
+|---:|:---:|:---:|:---:|---|
+| 0 | `00` | いいえ | いいえ | 初期状態。最初のインスタンス生成時に保存する |
+| 1 | `01` | はい | いいえ | 元の演算を使う。再び有効にできる |
+| 2 | `10` | いいえ | はい | 戻す先が未保存のため不正。インスタンス生成時に例外となる |
+| 3 | `11` | はい | はい | `HDArray` の演算を pyaino の部品に委ねる |
+
+最初に通常微分を有効にすると、`OperatorOverload` の生成時に `save()` で **0 → 1**、続く呼び出しで `overload()` により **1 → 3** と進む。停止すると `recover()` で **3 → 1** となる。保存済みのメソッドはそのまま残るため、以後は **1 と 3 の間** を行き来する。停止中にもう一度停止しても、また有効なときにもう一度有効化しても、ID は変化しない。
+
+**通常微分と高階微分は、どちらも有効時の ID が 3 である。** 3 のまま別の `HDF` を指定しても、`overload()` は再実行されない。同じプロセスで通常微分から高階微分へ移るときは、`set_derivative(False)` でいったん 1 に戻してから `set_higher_derivative(True)` を呼ぶ。逆方向は `set_higher_derivative(False)`、`set_derivative(True)` の順にする。
+
+#### 継続して切り替える場合と、with の中だけ切り替える場合
+
+`OperatorOverload(True)()` の最初の括弧でインスタンスを作り、次の括弧で `__call__()` を実行する。切り替えた状態は呼び出し後も続く。`nucleus.operator_overload()` はこの呼び出しの簡略形である。通常のユーザプログラムでは、微分のモードやグラフ生成の設定も一緒に行う `set_derivative()` または `set_higher_derivative()` を使う。
+
+`with` で使う場合、インスタンス生成時の ID を `self.operator_state` に控え、`__enter__()` で指示を適用する。`__exit__()` は控えておいた ID に従う。例えば 3 から停止した場合は終了時に再び有効にする。既に 1 のところでさらに停止を指定した場合は、終了時にも 1 のままにする。このため、内側で停止を重ねても外側の停止が保たれる。
+
+| 生成直前の ID | `with` での指定 | 実行中 | 終了後 |
+|---:|---|---:|---:|
+| 3 | `OperatorOverload(False)` | 1 | 3 |
+| 1 | `OperatorOverload(False)` | 1 | 1 |
+| 1 | `OperatorOverload(True)` | 3 | 1 |
+| 3 | `OperatorOverload(True)` | 3 | 3 |
+| 0 | `OperatorOverload(False)` | 1 | 1 |
+| 0 | `OperatorOverload(True)` | 3 | 3 |
+
+**初回だけは注意が要る。** ID 0 から始めると、控えた ID は 0 であり、その直後に `save()` を行って 1 になる。`__exit__()` が有効化を取り消すのは控えた ID が 1 の場合なので、初回に直接 `with OperatorOverload(True)` を使うと、終了後も 3 が残る。第10章の `CompositFunction` が内部で有効化するときも、この規則に従う。
+
+#### 演算子と計算グラフの関係
+
+演算子の置き換えは「`x * x` からどの演算を呼ぶか」を決める。`Config.create_graph` は「呼ばれた部品の入出力をグラフにつなぐか」を決める。二つを別々に扱う理由は、同じ `x * x` でも、実行する場所によって必要な処理が違うからである。
+
+| 実行する場所 | ID の動き | その理由 |
+|---|---|---|
+| 通常微分での `Function.__forward__()` と `__backward__()` の実装部分 | 3 のまま | 位置入力や出力勾配を `ndarray` のビューにして渡す。内部の乗算は配列演算になる |
+| 高階微分での `HDFunction` の `__forward__()` | 3 → 1 → 3 | 元の `HDArray` を保持しながら、内部の演算子による再呼び出しを防ぐ |
+| 高階微分での `HDFunction` の `__backward__()` | 3 のまま | `HDArray` に対する乗算などを微分可能な部品で実行し、次の微分に必要な接続を作る |
+
+たとえば `HDFunctions.Mul.__forward__()` の中にも `x0 * x1` と書いてある。ここで乗算を有効にしたまま `HDArray` 同士を掛けると、再び `HDFunctions.Mul` を呼んでしまう。そこで順伝播の数値を求める間は置き換えを止める。逆伝播では、入力に応じて勾配が変わる。その式の乗算を次の微分で辿るために、置き換えを有効にしておく。
+
+次の例は新しい Python プロセスで実行する。停止中にも `Functions.mul` を明示的に呼べば、`create_graph` が真なので `Mul` の接続が作られる。
+
+```python
+from pyaino.Config import *
+
+assert Config.operator_state == 0
+set_derivative(True)
+from pyaino import nucleus
+from pyaino import Functions as F
+
+x = np.hdarray([2.0], dtype=Config.dtype)
+assert Config.operator_state == 3
+assert type(x).__mul__ is F.mul
+
+with nucleus.OperatorOverload(False):
+    assert Config.operator_state == 1
+    assert type(x).__mul__ is type(x).original_mul
+    assert Config.create_graph
+    y = F.mul(x, x)
+    assert isinstance(next(iter(y.creator)), F.Mul)
+
+assert Config.operator_state == 3
+assert type(x).__mul__ is F.mul
+y.backtrace()
+assert x.grad.item() == 4
+set_derivative(False)
+assert Config.operator_state == 1
+```
+
+### 11.3　Function の初期状態と `reset_io()`
+
+`Function.__init__(self)` は最初に `generation` を 0 にする。派生クラスですでに `config` を定義していればその値を保ち、未定義なら `None` にする。この `config` は層ごとの設定であり、モジュールの `Config` とは別である。最後に `self.reset_io()` を呼ぶ。
+
+次の8属性は、インスタンスを作ったときと、`Function.forward()` に入ったときに同じ値に戻る。
+
+| 属性 | 初期値 | 今回の演算で設定する内容 |
+|---|---|---|
+| `inputs` | `None` | グラフを作るときに入力変数の実体を保持する |
+| `outputs` | `None` | グラフに接続した出力変数への弱参照を保持する |
+| `outputs_copy` | `None` | 強参照を残す設定のときに出力リストを浅く複製する |
+| `output_shapes` | `None` | グラフ生成の有無にかかわらず出力順に形状を記録する |
+| `graph_exist` | `False` | `ComputationGraph.build_graph()` が接続を終えると `True` になる |
+| `called_in_forward` | `None` | 初期化直後に呼び出し時の `Config.in_forward` を記録する |
+| `called_in_backward` | `None` | 初期化直後に呼び出し時の `Config.in_backward` を記録する |
+| `io_aliases` | `()` | 内部呼び出しで保存された入出力の別名属性名を保持する |
+
+`reset_io()` は `config` と `generation` を変更しない。グラフを接続するたびに、関数の世代は `build_graph()` が入力の世代から決める。今回グラフを作ったかどうかは `graph_exist` で確認する。
+
+`io_aliases` を空にする操作は、記録していた属性名を忘れるだけである。記録した属性の参照を外す処理は `release_io_aliases()` が担う。部品が局所計算のために保持する `self.x` などの管理や、変数の勾配の初期化も `reset_io()` の役割には含まれない。
 
 ### 11.4　補助処理と互換名
 
@@ -851,7 +1072,7 @@ for seed, expected in [(1, 5), (3, 15)]:
 | `fix_inconsistent_variable(f, x)` | 想定外の入力を `HDArray` に包み直し、警告と ID の更新を行う補助処理。新しい変数を返すので、元の外部変数の同一性まで回復する保証はない |
 | `print_data_class_etc(xs, comment=None)` | 変数の ID、型、値、世代、生成元を表示する |
 | `f.generate_dot_graph(var_set=None, verbose=False)` | 関数一つとその入出力の DOT 断片と、記述済み変数の ID 集合を返す。`_dot_var` は変数ラベルを作る。この版の `verbose=True` には未定義の `f` を参照する箇所がある |
-| `record_log()`、`clear_log()` | 前者は `Config.log_set` を `Config.log_file` に追記して集合を空にする。後者は `Config.function_list` を空にする。設定属性の用意を確認して使う |
+| `debug_print()` | `Config.enable_debug_print` が真のときに、順伝播、逆伝播、グラフの接続や走査などの診断情報を表示する |
 
 <a name="s12"></a>
 
@@ -869,22 +1090,23 @@ python -m pyaino.test.test_nucleus cupy
 
 引数を省くと NumPy と導入済みの CuPy が対象になる。最初に `Testing:` の行で、読み込まれた `nucleus.py` を確認する。各組は別プロセスで動く。数値判定の件数とプロセスの終了コードを確認する構成で、画面に結果を出す。
 
-### 12.2　対象版の実機記録
+### 12.2　実機での確認結果
 
-2026年12月24日、Windows 上の Python 3.12.8 で、pyaino 本体に含まれる `test_nucleus.py` を実行した。CuPy の試験には NVIDIA GeForce RTX 4060 Ti（CC 8.9）を使用した。
+Windows 上の Python 3.12.8 で、インストールした pyaino の `test_nucleus.py` を実行した。CuPy の試験には NVIDIA GeForce RTX 2070（CC 7.5）を使用した。
 
-| 試験群 | 主な確認内容 | NumPy 2.2.6 | CuPy 14.2.0 |
+| 試験群 | 主な確認内容 | NumPy 2.2.6 | CuPy 13.3.0 |
 |---|---|---:|---:|
 | derivative | 通常微分、ビュー、演算子、複合式 | 14/14 | 14/14 |
 | higher_derivative | 単独の部品と合成した式の高階微分 | 11/11 | 11/11 |
-| state | 走査順、再入、例外後の復帰、内部呼び出し | 5/5 | 5/5 |
+| state | 走査順、再入、例外時の記録、内部呼び出し | 5/5 | 5/5 |
 | backtrace | 独立した走査、合流、起点、単一出力の CompositFunction | 9/9 | 9/9 |
 | EntropyDivergence | AttentionCore と PairwiseGap | 1/1 | 1/1 |
 | JSDivergence | AttentionCore と PairwiseGap | 1/1 | 1/1 |
 | graph | 接続、勾配の授受、登録先、None、二出力の4通り | 9/9 | 9/9 |
 | graph_hd | 起点の勾配の同一性、`nucleus.gradient()` の反復 | 2/2 | 2/2 |
-| independent | 静的な接続、独立した走査、入れ子の逆伝播、例外からの復帰 | 8/8 | 8/8 |
-| **合計** | | **60/60 PASS** | **60/60 PASS** |
+| independent | 入出力の検査、独立した走査、入れ子の逆伝播と停止時の記録 | 8/8 | 8/8 |
+| grad_graph | 勾配の接続、混在する経路、生成元と複数出力の弱参照 | 10/10 | 10/10 |
+| **合計** | | **70/70 PASS** | **70/70 PASS** |
 
 通常部品の順伝播・逆伝播の内側では、どちらも `ndarray`、演算子状態は両方 3 だった。AttentionCore の二組では、どちらの環境でも比較した `gq, gk, gv` の最大絶対差はすべて 0 だった。二組は独立したプロセスで実行しており、同一プロセスで二方式を連続実行した場合の終了時挙動はこの結果に含まない。
 
@@ -897,11 +1119,21 @@ python -m pyaino.test.test_nucleus cupy
 | 1　静的メソッドによる接続 | クラスから直接呼べる。入力が世代4なら関数は4、出力は5となり、既存の走査記録は変わらない |
 | 2　順伝播からの呼び出し | `Function.forward()` はグローバルなインスタンスを経由せずクラスから接続する |
 | 3　別々の合成関数 | 二つの合成関数と通常の走査で、三者の記録が互いに独立している |
-| 4　外側でグラフ生成が有効な場合 | 通常の走査で微分でき、専用の走査記録は空のまま。明示的な `backward()` は従来どおり例外になる |
+| 4　外側でグラフ生成が有効な場合 | 通常の走査で微分でき、専用の走査記録は空のまま。明示的な `backward()` は例外になる |
 | 5　分岐と内部走査 | 第10章の例で初期勾配 1 に対して入力勾配 5。内部走査の前後で外側の状態が一致する |
 | 6　重み付きの分岐 | 初期勾配 3 に対して入力勾配 15。直接の経路から届いた 3 も残る |
-| 7　内部での例外 | 内外の `current_func` がともに解除され、各走査の記録が別々に残る。実行設定も復帰する |
-| 8　再入禁止と再実行 | 同じインスタンスへの再入を勾配変更前に拒否する。例外後に改めて順伝播すると、初期勾配 3 に対して入力勾配 6 を得る |
+| 7　内部での例外 | 内外の `current_func` にそれぞれ処理中の関数が残り、二組の走査記録を独立に調べられる |
+| 8　停止後の再入 | 同じインスタンスへの再入を拒否し、内外の走査記録と勾配を保つ |
+
+#### 勾配の計算グラフを確認する10件
+
+| 試験 | 確認したこと |
+|---|---|
+| 1・2　生成元のない勾配 | `ndarray` から生成元のない `HDArray` の登録先を作れる。生成元が空の `HDArray` からも世代の最大値を反映する |
+| 3・4　接続時の検査 | 登録先 `x.grad` と接続元 `gx` をそれぞれ検査する |
+| 5・6　異なる種類の勾配の合流 | 線形の項と二乗の項のどちらを先に登録しても、一階微分が 7、二階微分が 2 になる |
+| 7　生成元の合流 | 複数の生成元を登録し、それぞれの出力から登録先を参照できる |
+| 8〜10　複数出力 | 第1出力、第2出力の各位置で対象だけを差し替える。他方の参照先が解放済みでも位置を維持する |
 
 ### 12.3　想定と違うとき、最初に見る場所
 
@@ -912,11 +1144,10 @@ python -m pyaino.test.test_nucleus cupy
 | 合流した勾配が小さい | 同じ値を別々の変数で包んでいないか、同じ入力が出るすべての位置に勾配を返したかを確認する |
 | 二階微分で経路が途切れる | 一回目の勾配の `creator` と、逆伝播で使った保存入力・出力の同一性を確認する |
 | 明示的な逆伝播で形状が合わない | 直前の `output_shapes`、渡した勾配の個数、同一インスタンスの再使用を確認する |
-| 走査中に例外になった | 次の走査を始める前に、外側と内側の各インスタンスで両集合を確認する。`seen_func` は発見済みの記録なので完了扱いしない |
+| 走査中に例外になった | `current_func` で停止した関数を特定し、`seen_var` で勾配の到達範囲を調べる。`seen_func` は発見済みの記録である。内部走査があればそちらも確認する |
 
-設計を変更するときも、まず変数に何を残すか、個々の演算は何を受け取って何を返すか、グラフはどの接続を辿るかを確認する。たとえば二出力の一方だけを今回使うという情報を持つのは走査側である。したがって、その判断を置く場所は `ComputationGraph.get_grads()` となる。これが三者の担務を決めておく実際の効用である。
+### 12.4　モデルを組み立てるときの判断
 
----
+利用者が順伝播の組み合わせを試すときは、まず普通の Python 関数に書く。それだけで、実際に使った部品の逆伝播を `ComputationGraph` がつないでくれる。呼び出し順や合算の方法を部品内で決められるところは、提供者が `Function` にまとめ、外側から一つの演算として扱えるようにする。さらに勾配を微分したい経路には `HDFunction` を使い、逆伝播の式にも必要な接続を残す。
 
-**照合用情報**　対象コミットの `nucleus.py` の SHA-256（Git に記録された改行のまま）は `aa617d18702006a4f65a36732fa6b752523473e46160bfa417591e32f11f9f89`。関連実装は `Config.py`、`Functions.py`、`HDFunctions.py`、`safe_np.py`。本書の独立した Python 実行例10本は Python 3.12.16、NumPy 2.3.5 で確認した。第5章の抜粋はメソッド内の処理順を示す。
-
+このどの場面でも、`HDArray` が変数を表し、`Function` が入出力を含めて演算を実行し、`ComputationGraph` が計算グラフをつなぎ、辿る。明示的に逆伝播を指示する場合も、グラフに任せる場合も、同じ演算部品の `backward()` に出力勾配を渡せば、入力勾配を受け取れる。
