@@ -616,7 +616,7 @@ class OperatorOverload:
         self.save = OverloadContents().save
         self.overload = OverloadContents().overload
         self.recover = OverloadContents().recover
-        self.operator_state = Config.operator_state # 元の状態を保持
+        initial_state = Config.operator_state
 
         if Config.operator_state == 0:
             self.save()
@@ -625,8 +625,10 @@ class OperatorOverload:
         elif Config.operator_state == 2:
             raise Exception('Operator state is wrong.')
 
+        # 初回の保存は維持し、with 終了時は保存後の状態に戻す。
+        self.operator_state = Config.operator_state
         debug_print('<operator init>', f'HDF={HDF}',
-                    f'state={self.operator_state}->{Config.operator_state}')        
+                    f'state={initial_state}->{self.operator_state}')        
 
     def __enter__(self):
 
