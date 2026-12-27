@@ -1,6 +1,6 @@
 """pyaino.nucleus の回帰試験。IDLEのF5、または python -m pyaino.test.test_nucleus。
 引数なしではNumPyと導入済みのCuPyを試験。引数 numpy / cupy で個別実行。
-通常微分14件、高階微分11件、走査状態5件、backtrace 9件、AttentionCore 2件、グラフ管理9件、高階微分の追加確認2件、接続と独立走査8件の計60件。
+通常微分14件、高階微分11件、走査状態5件、backtrace 9件、AttentionCore 2件、グラフ管理9件、高階微分の追加確認2件、接続と独立走査8件、勾配グラフ10件の計70件。
 モード間の状態の持ち越しとCuPyでの終了時障害を切り分けるため、各組を別プロセスで実行する。
 """
 import importlib.util
@@ -379,6 +379,18 @@ def state(backend):
     idle()
     print('PASS reentry blocked')
 
+    class DefaultParent(Parent):
+        def __backward__(self, gy):
+            return self.child.backward() * gy
+
+    p = DefaultParent()
+    v = x()
+    p(v).backtrace(grad=3)
+    assert events[-1] is p and v.grad.item() == 6
+    idle()
+    print('PASS child.backward() uses default gradient')
+
+    # 異常終了後は走査状態を保持するため、この試験をグループの最後に置く。
     class Broken(Probe):
         def __backward__(self, gy):
             assert trace.current_func is self
@@ -393,27 +405,10 @@ def state(backend):
         assert str(exc) == 'intentional'
     else:
         raise AssertionError('missing exception')
-    idle()
+    assert trace.current_func is broken
     assert sv == {id(root), id(mid)} and sf == {id(broken), id(tail)}
-    v = x()
-    after = Probe()
-    root = after(v)
-    root.backtrace()
-    assert sv == {id(root), id(v)} and sf == {id(after)}
-    assert v.grad.item() == 2
-    idle()
-    print('PASS exception cleanup and next trace')
-
-    class DefaultParent(Parent):
-        def __backward__(self, gy):
-            return self.child.backward() * gy
-
-    p = DefaultParent()
-    v = x()
-    p(v).backtrace(grad=3)
-    assert events[-1] is p and v.grad.item() == 6
-    idle()
-    print('PASS child.backward() uses default gradient')
+    assert not cfg.Config.in_backward and cfg.Config.create_graph
+    print('PASS failed backward retains current_func and trace records')
 
 
 def backtrace(backend):
@@ -705,7 +700,31 @@ def independent_graph_checks(backend):
     assert f.generation == 4 and f.graph_exist
     assert y.generation == 5 and y.creator == {f}
     assert snapshot(outer) == before
-    print('PASS static build_graph and generation')
+    # 同じ接続試験で、入力なし・None・不完全な入出力も確認する。
+    graph = n.ComputationGraph
+    assert isinstance(vars(graph)['assert_graph_ready'], staticmethod)
+    for inputs, generation in (([], 0), ([None], 0), ([None, None], 0), ([None, x], 4)):
+        probe, out = n.Function(), n.HDArray(data())
+        probe.generation = 9
+        graph.build_graph(probe, inputs, [out])
+        assert probe.generation == generation
+        assert out.generation == probe.generation + 1 and out.creator == {probe}
+
+    for attr in (None, 'creator', 'generation'):
+        bad = data() if attr is None else n.HDArray(data())
+        if attr is not None:
+            delattr(bad, attr)
+        expected = TypeError if attr is None else RuntimeError
+        for inputs, outputs in (([bad], [n.HDArray(data())]), ([x], [bad])):
+            probe = n.Function()
+            try:
+                graph.build_graph(probe, inputs, outputs)
+            except expected:
+                assert not probe.graph_exist
+            else:
+                raise AssertionError('invalid graph variable accepted')
+    assert snapshot(outer) == before
+    print('PASS static build_graph, generation and input/output validation')
 
     # グローバルなインスタンスのメソッドを経由していないことを確認する。
     def unexpected(*args):
@@ -768,12 +787,11 @@ def independent_graph_checks(backend):
         def __backward__(self, gy):
             assert outer.current_func is self
             state = snapshot(outer)
-            try:
-                return self.part.backward(gy)
-            finally:
-                assert snapshot(outer) == state
-                assert self.part.graph.current_func is None
-                assert not cfg.Config.create_graph
+            gx = self.part.backward(gy)
+            assert snapshot(outer) == state
+            assert self.part.graph.current_func is None
+            assert not cfg.Config.create_graph
+            return gx
 
     def nested(seed, expected):
         part = Composite()
@@ -823,7 +841,8 @@ def independent_graph_checks(backend):
 
     class Guarded(n.CompositFunction):
         def _forward(self, x):
-            return Guard()(x)
+            self.guard = Guard()
+            return self.guard(x)
 
     part = Guarded()
     block = Block(part)
@@ -836,21 +855,169 @@ def independent_graph_checks(backend):
         pass
     else:
         raise AssertionError('inner exception lost')
-    assert outer.current_func is None and part.graph.current_func is None
+    # 内外の走査は、それぞれ異常終了時の関数と記録を保持する。
+    assert outer.current_func is block
+    assert part.graph.current_func is part.guard
     assert cfg.Config.create_graph and not cfg.Config.in_backward
-    assert outer.seen_var == {id(root)}
+    assert outer.seen_var == {id(root)} and outer.seen_func == {id(block)}
     assert part.graph.seen_var == {id(part.outputs[0])}
-    print('PASS nested exception cleanup and independent records')
+    assert part.graph.seen_func == {id(part.guard)}
+    print('PASS nested failure retains both functions and independent records')
 
-    part.fail = False
-    new_x = n.HDArray(data())
-    new_root = block(new_x)
-    new_root.backtrace(grad=3)
-    assert new_x.grad.item() == 6
-    assert outer.seen_var == {id(new_root), id(new_x)}
-    assert part.graph.seen_var == {id(part.outputs[0]), id(part.inputs[0])}
-    assert outer.current_func is None and part.graph.current_func is None
-    print('PASS same-instance reentry blocked and fresh forward recovers')
+    # 再入禁止の判定で、障害解析に必要な記録や起点の勾配を上書きしない。
+    for graph, y in ((outer, root), (part.graph, part.outputs[0])):
+        before = snapshot(graph)
+        seed = y.grad
+        try:
+            graph.backtrace(y, grad=99)
+        except RuntimeError as exc:
+            assert 'already running' in str(exc)
+        else:
+            raise AssertionError('trace accepted after failed backward')
+        assert snapshot(graph) == before and y.grad is seed
+    print('PASS reentry after failure preserves both traces')
+
+
+def grad_graph_checks(backend):
+    """勾配値の集積と、高階微分に必要なグラフの接続を分けて確認する。"""
+    import weakref
+    from pyaino import Config as cfg, nucleus as n, HDFunctions as H
+    verify(cfg, n, H)
+    cfg.set_higher_derivative(True)
+    np = cfg.Config.np
+    assert np.__name__ == backend
+    Graph = n.ComputationGraph
+    assert isinstance(vars(Graph)['build_grad_graph'], staticmethod)
+
+    def data(value=2):
+        return n.HDArray(np.array([value], dtype=np.float32))
+
+    def put(graph, x, gx):
+        f = n.Function()
+        f.inputs = [x]
+        graph.set_input_grads(f, (gx,))
+
+    # 通常の配列も値を登録する。高階微分時の集積先は最初からHDArray。
+    graph, x = Graph(), data()
+    put(graph, x, np.array([3.], dtype=np.float32))
+    assert isinstance(x.grad, n.HDArray) and x.grad.item() == 3
+    assert x.grad.generation == 0 and not x.grad.creator
+    assert graph.seen_var == {id(x)}
+    print('PASS ndarray gradient initializes HD accumulator without creator')
+
+    # 生成元が空でも世代を引き継ぐ。集積済みの世代は下げない。
+    original = x.grad
+    for generation in (4, 1):
+        gx = data(1)
+        gx.generation = generation
+        put(graph, x, gx)
+        assert x.grad is original and x.grad.generation == 4 and not x.grad.creator
+    assert x.grad.item() == 5
+    print('PASS generation maximum with empty creator')
+
+    # グラフに接続する両端の型と属性を検査する。
+    for side in ('accumulator', 'source'):
+        for missing in (None, 'generation', 'creator'):
+            x = data()
+            x.grad, gx = data(), data()
+            bad = np.array([1.], dtype=np.float32) if missing is None else data()
+            if missing:
+                delattr(bad, missing)
+            if side == 'accumulator':
+                x.grad = bad
+            else:
+                gx = bad
+            expected = TypeError if missing is None else RuntimeError
+            try:
+                Graph.build_grad_graph(x, gx)
+            except expected:
+                pass
+            else:
+                raise AssertionError((side, missing))
+        print('PASS build_grad_graph validates ' + side)
+
+    # 片方の枝にだけ、別の変数から計算したバイアスを渡す。
+    # その枝の世代が高くなり、同世代の関数の走査順に依存せず順序を指定できる。
+    class Linear(n.Function):
+        def __forward__(self, x, b):
+            return 3 * x + b
+
+        def __backward__(self, gy):
+            gx = 3 * gy
+            assert type(gx) is np.ndarray
+            order.append('linear')
+            return gx, gy
+
+    class Quadratic(n.HDFunction):
+        def __forward__(self, x, b):
+            self.x = x
+            return x * x + b
+
+        def __backward__(self, gy):
+            gx = gy * 2 * self.x
+            assert isinstance(gx, n.HDArray) and gx.creator
+            order.append('square')
+            return gx, gy
+
+    for first in ('linear', 'square'):
+        order = []
+        x, b = data(), data(1)
+        late = H.assign(data(1))
+        u = Linear()(x, late if first == 'linear' else b)
+        v = Quadratic()(x, b if first == 'linear' else late)
+        y = u + v
+        g = n.gradient(y, x)
+        assert order == ([first, 'square'] if first == 'linear' else [first, 'linear'])
+        assert g.item() == 7 and isinstance(g, n.HDArray) and g.creator
+        assert n.gradient(g, x).item() == 2
+        print('PASS mixed branches ' + first + ' first: gx=7 ggx=2')
+
+    # 異なる二つの生成元を一つの勾配変数につなぐ。
+    x, t = data(), data()
+    a, b = H.square(t), H.assign(t)
+    expected = a.creator | b.creator
+    graph = Graph()
+    put(graph, x, a)
+    put(graph, x, b)
+    assert len(expected) == 2 and x.grad.creator == expected
+    assert x.grad.item() == 6 and x.grad.generation == max(a.generation, b.generation)
+    assert all(f.outputs[0]() is x.grad for f in expected)
+    assert n.gradient(x.grad, t).item() == 5
+    print('PASS merged creators and reverse links')
+
+    # 生成元の二出力のうち、対象の弱参照だけを差し替える。
+    class Pair(n.HDFunction):
+        def __forward__(self, t):
+            return 2 * t, 3 * t
+
+        def __backward__(self, ga, gb):
+            return 2 * ga + 3 * gb
+
+    for index in (0, 1):
+        f, t, x = Pair(), data(), data()
+        ys = f(t)
+        other = f.outputs[1 - index]
+        put(Graph(), x, ys[index])
+        assert len(f.outputs) == 2 and x.grad.creator == {f}
+        assert isinstance(f.outputs[index], weakref.ReferenceType)
+        assert f.outputs[index]() is x.grad and x.grad is not ys[index]
+        assert f.outputs[1 - index] is other and other() is ys[1 - index]
+        assert n.gradient(x.grad, t).item() == 2 + index
+        assert n.gradient(ys[1 - index], t).item() == 3 - index
+        print('PASS replace output ' + str(index) + ' and preserve sibling')
+
+    # 使われない出力の弱参照がすでに切れていても位置を維持する。
+    import gc
+    f, t, x = Pair(), data(), data()
+    gx, unused = f(t)
+    ref = f.outputs[1]
+    del unused
+    gc.collect()
+    assert ref() is None
+    put(Graph(), x, gx)
+    assert len(f.outputs) == 2 and f.outputs[0]() is x.grad and f.outputs[1] is ref
+    assert n.gradient(x.grad, t).item() == 2
+    print('PASS preserve expired sibling weak reference')
 
 
 def worker(backend, mode):
@@ -864,6 +1031,8 @@ def worker(backend, mode):
         return run(backend, mode)
     if mode in ('graph', 'graph_hd'):
         graph_checks(backend, mode == 'graph_hd')
+    elif mode == 'grad_graph':
+        grad_graph_checks(backend)
     elif mode == 'independent':
         independent_graph_checks(backend)
     elif mode == 'state':
@@ -876,7 +1045,8 @@ def worker(backend, mode):
 
 
 GROUPS = (('derivative', 14), ('higher_derivative', 11), ('state', 5), ('backtrace', 9),
-          ('EntropyDivergence', 1), ('JSDivergence', 1), ('graph', 9), ('graph_hd', 2), ('independent', 8))
+          ('EntropyDivergence', 1), ('JSDivergence', 1), ('graph', 9), ('graph_hd', 2), ('independent', 8),
+          ('grad_graph', 10))
 
 
 WORKER_SCRIPT = Path(__file__).resolve()
@@ -894,7 +1064,7 @@ def run_group(backend, mode, expected):
           and not any(line.startswith('FAIL ') for line in lines))
     if ok:
         for line in lines:
-            if mode in ('graph', 'graph_hd', 'independent') and line.startswith('PASS '):
+            if mode in ('graph', 'graph_hd', 'independent', 'grad_graph') and line.startswith('PASS '):
                 print(line)
             elif line.startswith(('  inside forward/', 'Config file:', 'NOTE:', 'PASS Entropy', 'PASS JS')):
                 print(line)
